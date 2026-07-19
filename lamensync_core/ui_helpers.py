@@ -38,24 +38,34 @@ def center_text(text, width=None):
 
 def print_header():
     cols = get_term_cols()
-    title = "LAMENSYNC"
+    
+    art = [
+        "██╗      █████╗ ███╗   ███╗███████╗███╗   ██╗███████╗██╗   ██╗███╗   ██╗ ██████╗",
+        "██║     ██╔══██╗████╗ ████║██╔════╝████╗  ██║██╔════╝╚██╗ ██╔╝████╗  ██║██╔════╝",
+        "██║     ███████║██╔████╔██║█████╗  ██╔██╗ ██║███████╗ ╚████╔╝ ██╔██╗ ██║██║     ",
+        "██║     ██╔══██║██║╚██╔╝██║██╔══╝  ██║╚██╗██║╚════██║  ╚██╔╝  ██║╚██╗██║██║     ",
+        "███████╗██║  ██║██║ ╚═╝ ██║███████╗██║ ╚████║███████║   ██║   ██║ ╚████║╚██████╗",
+        "╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═══╝ ╚═════╝",
+    ]
     subtitle = "Rapido. Fiel. Instantaneo."
     version = "v1.0.0"
-    
+
     if color_supported():
         orange = '\033[38;5;208m'
         reset = Colors.ENDC
-        print(center_text(f"{orange}{title}{reset}", cols))
-        print(center_text(subtitle, cols))
-        print(center_text(version, cols))
-        bar = "═" * (len(title) + 6)
+        for line in art:
+            print(center_text(f"{orange}{line}{reset}", cols))
+        bar = "─" * 50
         print(center_text(f"{orange}{bar}{reset}", cols))
-    else:
-        print(center_text(title, cols))
         print(center_text(subtitle, cols))
         print(center_text(version, cols))
-        bar = "─" * (len(title) + 4)
+    else:
+        for line in art:
+            print(center_text(line, cols))
+        bar = "─" * 50
         print(center_text(bar, cols))
+        print(center_text(subtitle, cols))
+        print(center_text(version, cols))
     print()
 
 
