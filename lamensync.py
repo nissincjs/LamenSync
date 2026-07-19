@@ -122,6 +122,10 @@ def main():
             # Se chegou aqui, a conexão foi bem-sucedida
             break
             
+        except KeyboardInterrupt:
+            _clean_terminal()
+            print("\nInterrompido.")
+            raise SystemExit(0)
         except AuthKeyDuplicatedError:
             color_print("\n[ ERRO ]", Colors.FAIL)
             print("A sessão está sendo usada em múltiplos endereços IP simultaneamente.")
