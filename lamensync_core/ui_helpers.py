@@ -38,8 +38,6 @@ def center_text(text, width=None):
 
 def print_header():
     cols = get_term_cols()
-    # Limita a largura maxima para nao ficar desproporcional em terminais largos
-    width = min(cols, 60)
     title = "LAMENSYNC"
     subtitle = "Rapido. Fiel. Instantaneo."
     version = "v1.0.0"
@@ -47,17 +45,17 @@ def print_header():
     if color_supported():
         orange = '\033[38;5;208m'
         reset = Colors.ENDC
-        print(center_text(f"{orange}{title}{reset}", width))
-        print(center_text(subtitle, width))
-        print(center_text(version, width))
-        bar = "═" * (len(title) + 4)
-        print(center_text(f"{orange}{bar}{reset}", width))
+        print(center_text(f"{orange}{title}{reset}", cols))
+        print(center_text(subtitle, cols))
+        print(center_text(version, cols))
+        bar = "═" * (len(title) + 6)
+        print(center_text(f"{orange}{bar}{reset}", cols))
     else:
-        print(center_text(title, width))
-        print(center_text(subtitle, width))
-        print(center_text(version, width))
-        bar = "─" * (len(title) + 2)
-        print(center_text(bar, width))
+        print(center_text(title, cols))
+        print(center_text(subtitle, cols))
+        print(center_text(version, cols))
+        bar = "─" * (len(title) + 4)
+        print(center_text(bar, cols))
     print()
 
 
