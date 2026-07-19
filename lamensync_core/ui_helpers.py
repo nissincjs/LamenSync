@@ -38,7 +38,7 @@ def center_text(text, width=None):
 
 def print_header():
     cols = get_term_cols()
-    
+
     art = [
         "██╗      █████╗ ███╗   ███╗███████╗███╗   ██╗███████╗██╗   ██╗███╗   ██╗ ██████╗",
         "██║     ██╔══██╗████╗ ████║██╔════╝████╗  ██║██╔════╝╚██╗ ██╔╝████╗  ██║██╔════╝",
@@ -49,23 +49,28 @@ def print_header():
     ]
     subtitle = "Rapido. Fiel. Instantaneo."
     version = "v1.0.0"
+    art_width = 80  # largura exata da arte ASCII
+
+    # Padding esquerdo para centralizar o bloco de 80 colunas no terminal
+    left_pad = max(0, (cols - art_width) // 2)
 
     if color_supported():
         orange = '\033[38;5;208m'
         reset = Colors.ENDC
         for line in art:
-            print(center_text(f"{orange}{line}{reset}", cols))
-        bar = "─" * 80
-        print(center_text(f"{orange}{bar}{reset}", cols))
-        print(center_text(subtitle, cols))
-        print(center_text(version, cols))
+            print(' ' * left_pad + f"{orange}{line}{reset}")
+        bar = "─" * art_width
+        print(' ' * left_pad + f"{orange}{bar}{reset}")
+        # Subtítulo e versão centralizados dentro do bloco de art_width
+        print(' ' * left_pad + f"{subtitle:^{art_width}}")
+        print(' ' * left_pad + f"{version:^{art_width}}")
     else:
         for line in art:
-            print(center_text(line, cols))
-        bar = "─" * 80
-        print(center_text(bar, cols))
-        print(center_text(subtitle, cols))
-        print(center_text(version, cols))
+            print(' ' * left_pad + line)
+        bar = "─" * art_width
+        print(' ' * left_pad + bar)
+        print(' ' * left_pad + f"{subtitle:^{art_width}}")
+        print(' ' * left_pad + f"{version:^{art_width}}")
     print()
 
 
