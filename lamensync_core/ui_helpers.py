@@ -55,14 +55,14 @@ def print_header():
         reset = Colors.ENDC
         for line in art:
             print(center_text(f"{orange}{line}{reset}", cols))
-        bar = "─" * 50
+        bar = "─" * 80
         print(center_text(f"{orange}{bar}{reset}", cols))
         print(center_text(subtitle, cols))
         print(center_text(version, cols))
     else:
         for line in art:
             print(center_text(line, cols))
-        bar = "─" * 50
+        bar = "─" * 80
         print(center_text(bar, cols))
         print(center_text(subtitle, cols))
         print(center_text(version, cols))
