@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+ENV/
+env/
+
+# System / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project specific logs and media
+erros.log
+*.log
+temp_media/
+
+# Project specific state and secrets (DO NOT COMMIT SESSIONS OR CONFIGS WITH API CREDENTIALS)
+config.json
+resume_state.json
+*.session
+*.session-journal

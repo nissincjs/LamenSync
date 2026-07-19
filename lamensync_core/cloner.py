@@ -1,0 +1,274 @@
+import os
+import time
+import logging
+import subprocess
+from telethon.errors.rpcerrorlist import FloodWaitError
+
+from lamensync_core.config import TEMP_DIR
+from lamensync_core.client_manager import safe_reconnect
+
+
+def clean_temp_dir():
+    """Limpa o diretório temporário de forma segura"""
+    try:
+        if os.path.exists(TEMP_DIR):
+            for file in os.listdir(TEMP_DIR):
+                try:
+                    os.remove(os.path.join(TEMP_DIR, file))
+                except Exception as e:
+                    logging.error(f"Erro ao limpar {file}: {e}")
+    except Exception as e:
+        logging.error(f"Erro ao acessar diretório temporário: {e}")
+
+
+def get_messages_safely(client, origin_chat, topic_id, last_id, limit):
+    """Obtém mensagens de forma segura com tratamento de erros"""
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            kwargs = dict(reverse=True, min_id=last_id, limit=limit)
+            if topic_id:
+                kwargs["reply_to"] = topic_id
+
+            # Verificar conexão antes de obter mensagens
+            if not client.is_connected():
+                print("Conexão perdida! Tentando reconectar...")
+                if not safe_reconnect(client):
+                    print("Falha ao reconectar. Encerrando.")
+                    return []
+
+            batch = list(client.iter_messages(origin_chat, **kwargs))
+            return batch
+        except Exception as e:
+            logging.error(f"Erro ao obter mensagens (tentativa {attempt}/{max_attempts}): {e}")
+            if attempt < max_attempts:
+                print(f"Tentando novamente... ({attempt}/{max_attempts})")
+                time.sleep(2 ** attempt)  # Backoff exponencial
+            else:
+                print("Falha ao obter mensagens após várias tentativas.")
+                return []
+
+    return []
+
+
+def send_with_retries(send_callable, max_tries=3):
+    last_exc = None
+    for attempt in range(1, max_tries + 1):
+        try:
+            return send_callable()
+        except FloodWaitError as e:
+            logging.error(f"FloodWait: aguardando {e.seconds}s (tentativa {attempt}/{max_tries})")
+            time.sleep(e.seconds)
+            last_exc = e
+        except Exception as e:
+            logging.error(f"Erro no envio (tentativa {attempt}/{max_tries}): {e}")
+            time.sleep(1.0)
+            last_exc = e
+    if last_exc:
+        raise last_exc
+
+
+def generate_video_thumbnail(video_path, message_id):
+    """
+    Gera uma thumbnail JPEG a partir do vídeo baixado usando ffmpeg.
+    
+    Tenta múltiplas posições de seek (0s, 1s, 5s) para encontrar um
+    keyframe válido. Se nenhum keyframe for encontrado, gera uma
+    thumb preta de 320x180 como fallback garantido.
+    
+    Args:
+        video_path: Caminho do arquivo de vídeo
+        message_id: ID da mensagem (para nome do arquivo de thumb)
+    
+    Returns:
+        Caminho do arquivo JPEG da thumbnail, ou None em caso de falha
+    """
+    thumb_path = os.path.join(TEMP_DIR, f"thumb_{message_id}.jpg")
+    
+    def _try_seek(seek_seconds):
+        """Tenta extrair um frame em seek_seconds usando input seeking"""
+        try:
+            result = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-ss", str(seek_seconds),
+                    "-i", video_path,
+                    "-frames:v", "1",
+                    "-q:v", "8",
+                    "-vf", "scale=320:-1",
+                    thumb_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if result.returncode == 0 and os.path.exists(thumb_path):
+                if os.path.getsize(thumb_path) > 500:
+                    return True
+            return False
+        except Exception:
+            return False
+    
+    try:
+        # Tenta múltiplas posições: 0s, 1s, 5s
+        for pos in [0, 1, 5]:
+            if _try_seek(pos):
+                return thumb_path
+        
+        # Fallback: thumb preta de placeholder (sempre funciona)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "lavfi",
+                "-i", "color=c=black:s=320x180:d=0.1",
+                "-frames:v", "1",
+                thumb_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 300:
+            return thumb_path
+        
+        return None
+    except Exception as e:
+        logging.error(f"Erro ao gerar thumbnail com ffmpeg (msg {message_id}): {e}")
+        return None
+
+
+def extract_telegram_thumb(client, message_id, video_attr):
+    """
+    Tenta extrair a thumbnail nativa do Telegram do vídeo.
+    
+    Primeiro tenta os bytes diretos (PhotoStrippedSize),
+    depois tenta baixar via download_media (PhotoSize).
+    Se ambos falharem, retorna None para que o ffmpeg seja usado como fallback.
+    
+    Args:
+        client: TelegramClient conectado
+        message_id: ID da mensagem
+        video_attr: Atributo message.video
+    
+    Returns:
+        Caminho do arquivo JPEG da thumbnail, ou None
+    """
+    if not hasattr(video_attr, 'thumbs') or not video_attr.thumbs:
+        return None
+    
+    thumb_path = os.path.join(TEMP_DIR, f"thumb_{message_id}_native.jpg")
+    
+    # Estratégia 1: PhotoSize com type='m' (médio, geralmente 320px)
+    for t in video_attr.thumbs:
+        if getattr(t, 'type', '') == 'm':
+            try:
+                result = client.download_media(t, file=thumb_path)
+                if result and os.path.exists(result) and os.path.getsize(result) > 500:
+                    return result
+            except Exception:
+                pass
+    
+    # Estratégia 2: bytes diretos (PhotoStrippedSize)
+    for t in video_attr.thumbs:
+        if hasattr(t, 'bytes') and t.bytes and len(t.bytes) > 500:
+            try:
+                with open(thumb_path, "wb") as f:
+                    f.write(t.bytes)
+                if os.path.getsize(thumb_path) > 500:
+                    return thumb_path
+            except Exception:
+                pass
+    
+    # Estratégia 3: download_media em qualquer thumb com location
+    for t in video_attr.thumbs:
+        if hasattr(t, 'location') and t.location:
+            try:
+                result = client.download_media(t, file=thumb_path)
+                if result and os.path.exists(result) and os.path.getsize(result) > 500:
+                    return result
+            except Exception:
+                pass
+    
+    return None
+
+
+def download_media_resumable(client, message_id, media_attr, progress_callback=None):
+    """
+    Download de mídia com suporte a resume automático usando iter_download.
+
+    Preserva o nome original do arquivo (via media_attr.file_name ou
+    derivado do mime_type) para que o Telegram reconheça o tipo correto
+    (ex: vídeo com streaming, não documento genérico).
+
+    Args:
+        client: TelegramClient conectado
+        message_id: ID da mensagem (usado no nome do arquivo para resume)
+        media_attr: Atributo de mídia (message.video, message.photo, etc.)
+        progress_callback: Callback de progresso
+
+    Returns:
+        Caminho do arquivo baixado, ou None em caso de falha.
+        O arquivo parcial permanece no disco para retomada futura.
+    """
+    try:
+        # Determina o nome do arquivo: nome original > mime_type > sem extensão
+        original_name = getattr(media_attr, "file_name", None)
+        if not original_name and hasattr(media_attr, "attributes"):
+            for attr in media_attr.attributes:
+                if hasattr(attr, "file_name") and attr.file_name:
+                    original_name = attr.file_name
+                    break
+
+        if original_name:
+            # Sanitiza o nome: remove caracteres perigosos, prefixa com msg_id
+            safe_name = os.path.basename(original_name)
+            # Remove caracteres inválidos para sistema de arquivos
+            safe_name = "".join(c for c in safe_name if c.isalnum() or c in "._-() ")
+            safe_name = safe_name.strip()
+            if not safe_name:
+                safe_name = f"msg_{message_id}"
+            else:
+                safe_name = f"msg_{message_id}_{safe_name}"
+        else:
+            # Fallback: derivar extensão do mime_type
+            mime = getattr(media_attr, "mime_type", "")
+            ext_map = {
+                "video/mp4": ".mp4", "video/webm": ".webm", "video/x-matroska": ".mkv",
+                "audio/ogg": ".ogg", "audio/mp3": ".mp3", "audio/mpeg": ".mp3",
+                "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+                "application/pdf": ".pdf", "application/zip": ".zip",
+                "application/x-rar-compressed": ".rar",
+            }
+            ext = ext_map.get(mime, "")
+            safe_name = f"msg_{message_id}{ext}"
+
+        filepath = os.path.join(TEMP_DIR, safe_name)
+        offset = 0
+
+        # Tenta obter o tamanho total do arquivo via media_attr.size
+        expected_size = getattr(media_attr, "size", None)
+
+        # Verifica se já existe arquivo parcial no disco
+        if os.path.exists(filepath):
+            offset = os.path.getsize(filepath)
+            if offset > 0:
+                print(f"  [RESUME] Continuando download de {safe_name} "
+                      f"a partir de {offset / (1024*1024):.1f} MB")
+
+        # Usa iter_download com offset para retomar de onde parou
+        with open(filepath, "ab") as fd:
+            for chunk in client.iter_download(
+                media_attr,
+                offset=offset,
+                request_size=512 * 1024,  # 512KB chunks
+            ):
+                fd.write(chunk)
+                if progress_callback and expected_size:
+                    progress_callback(min(fd.tell(), expected_size), expected_size)
+
+        logging.info(f"Download resumível concluído: {filepath}")
+        return filepath
+    except Exception as e:
+        # Arquivo parcial permanece em disco para resume futuro
+        logging.error(f"Download resumível falhou (msg {message_id}): {e}")
+        return None
