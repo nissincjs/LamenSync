@@ -12,12 +12,15 @@ def bootstrap_venv():
     if in_venv and os.path.abspath(sys.prefix) == os.path.abspath(venv_dir):
         return
 
-    print("Detectado ambiente externo. Configurando ambiente virtual (.venv)...")
+    # Mensagem única e limpa
+    print("\u2699 Preparando ambiente...", flush=True)
     
     # Criar .venv se não existir
     if not os.path.exists(venv_dir):
-        print("Criando .venv...")
-        subprocess.check_call([sys.executable, "-m", "venv", venv_dir])
+        subprocess.check_call(
+            [sys.executable, "-m", "venv", venv_dir],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
         
     # Caminhos para python/pip do .venv
     if os.name == "nt":
@@ -27,13 +30,15 @@ def bootstrap_venv():
         venv_python = os.path.join(venv_dir, "bin", "python")
         venv_pip = os.path.join(venv_dir, "bin", "pip")
         
-    # Instalar dependências se requirements.txt existir
+    # Instalar dependências silenciosamente
     requirements_path = os.path.join(script_dir, "requirements.txt")
     if os.path.exists(requirements_path):
-        print("Instalando/atualizando dependências no .venv...")
-        subprocess.check_call([venv_pip, "install", "-r", requirements_path])
+        subprocess.check_call(
+            [venv_pip, "install", "-r", requirements_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
         
-    print("Reiniciando o script no ambiente virtual .venv...\n")
+    # Reiniciar no .venv
     args = [venv_python] + sys.argv
     if os.name == "nt":
         sys.exit(subprocess.run(args).returncode)
@@ -44,6 +49,7 @@ def bootstrap_venv():
 bootstrap_venv()
 
 import logging
+import shutil
 import time
 import os
 import atexit
@@ -99,6 +105,13 @@ atexit.register(_shutdown_gracefully)
 
 def main():
     print_header()
+
+    # --- Verificação de ffmpeg ---
+    if not shutil.which("ffmpeg"):
+        color_print("[AVISO]", Colors.WARNING)
+        print("ffmpeg não encontrado no sistema.")
+        print("  Miniaturas de vídeo não serão geradas (os vídeos ainda serão enviados).")
+        print("  Instale com: sudo apt install ffmpeg\n")
 
     # --- Verificação de atualizações ---
     print(f"Verificando atualizações...")
