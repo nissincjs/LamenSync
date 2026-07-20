@@ -76,7 +76,7 @@ from lamensync_core.config import (
 )
 from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info
 from lamensync_core.time_estimator import TimeEstimator
-from lamensync_core.client_manager import safe_reconnect, delete_session_files, is_content_protected
+from lamensync_core.client_manager import safe_reconnect, ensure_connected, delete_session_files, is_content_protected
 from lamensync_core.menu_finder import get_menu_from_channel
 from lamensync_core.state_manager import (
     save_resume_state, load_resume_state, delete_resume_state,
@@ -248,7 +248,18 @@ def main():
             errors = 0
             menu_found = False
 
-        destination_entity = client.get_input_entity(destination_chat)
+        # Obter entidade de destino com retry
+        destination_entity = None
+        for _ in range(5):
+            try:
+                destination_entity = client.get_input_entity(destination_chat)
+                break
+            except Exception as e:
+                logging.error(f"Erro ao obter entidade de destino: {e}")
+                time.sleep(5)
+        if destination_entity is None:
+            logging.critical("Não foi possível obter entidade de destino após 5 tentativas.")
+            raise SystemExit(1)
         
         # Verificar se o canal de origem tem proteção de conteúdo
         content_protected = is_content_protected(client, origin_chat)
@@ -258,7 +269,15 @@ def main():
         
         menu, menu_id = get_menu_from_channel(client, origin_chat, topic_id)
         
-        total_to_scan = count_to_process(client, origin_chat, topic_id, last_id)
+        # Contar mensagens com retry
+        total_to_scan = 0
+        for _ in range(3):
+            try:
+                total_to_scan = count_to_process(client, origin_chat, topic_id, last_id)
+                break
+            except Exception as e:
+                logging.error(f"Erro ao contar mensagens: {e}")
+                time.sleep(5)
         print(f"Mensagens a processar: {total_to_scan}")
 
         processed_since_reconnect = 0
@@ -271,11 +290,25 @@ def main():
 
         render_progress(scanned, total_to_scan, cloned, ignored, errors, start_ts, status_text, estimator)
 
+        # Loop principal blindado: nunca quebra com erro de rede
+        batch_fail_count = 0
         while True:
             # Usar a função segura para obter mensagens
             batch = get_messages_safely(client, origin_chat, topic_id, last_id, BATCH_SIZE)
             if not batch:
-                break
+                # Pode ser erro de rede — não quebra, tenta de novo
+                batch_fail_count += 1
+                wait = min(batch_fail_count * 10, 120)
+                logging.warning(f"Batch vazio (tentativa {batch_fail_count}). Aguardando {wait}s...")
+                print(f"\n[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...")
+                time.sleep(wait)
+                # Verifica conexão e reconecta se necessário
+                ok, new_entity = ensure_connected(client, destination_chat)
+                if ok:
+                    destination_entity = new_entity
+                    batch_fail_count = 0
+                continue
+            batch_fail_count = 0  # Reset ao conseguir batch
 
             # Pausa entre lotes (apenas para modo download)
             if scanned > 0 and should_download:
@@ -644,4 +677,5 @@ def main():
             pass
 
 if __name__ == "__main__":
-    main()
+    from lamensync_core.supervisor import supervised_main
+    supervised_main(main)
