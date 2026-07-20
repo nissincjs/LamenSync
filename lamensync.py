@@ -79,6 +79,7 @@ from lamensync_core.state_manager import (
 from lamensync_core.content_handler import get_chat_input, select_content_type
 from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
 from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail
+from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
 
 
 def _clean_terminal():
@@ -98,6 +99,21 @@ atexit.register(_shutdown_gracefully)
 
 def main():
     print_header()
+
+    # --- Verificação de atualizações ---
+    print(f"Verificando atualizações...")
+    if check_for_updates():
+        current = get_current_version()
+        print(f"Nova versão disponível! Atualizando...")
+        if auto_update():
+            restart_script()
+            return  # nunca chega aqui (os.execv substitui o processo)
+        else:
+            print("Não foi possível atualizar automaticamente.")
+            print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
+    else:
+        print(f"Você está na versão mais recente.\n")
+
     print_info()
 
     api_id, api_hash = get_api_credentials()
@@ -330,6 +346,7 @@ def main():
                         if not sent and "video" in content_types and getattr(message, "video", None):
                             message_type = "video"
                             doc_attrs = getattr(message.video, 'attributes', None)
+                            video_thumb = None
 
                             if should_download:
                                 try:

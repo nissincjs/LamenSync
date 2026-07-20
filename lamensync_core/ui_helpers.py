@@ -2,6 +2,8 @@ import os
 import sys
 import shutil
 
+from lamensync_core.updater import get_current_version
+
 class Colors:
     HEADER = '\033[95m'
     BLUE = '\033[94m'
@@ -48,7 +50,7 @@ def print_header():
         "╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═══╝ ╚═════╝",
     ]
     subtitle = "Rapido. Fiel. Instantaneo."
-    version = "v1.0.0"
+    version = get_current_version()
     art_width = 80  # largura exata da arte ASCII
 
     # Padding esquerdo para centralizar o bloco de 80 colunas no terminal
