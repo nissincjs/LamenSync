@@ -207,7 +207,7 @@ def main():
                     # Retomar clonagem
                     origin_chat = state['origin_chat']
                     topic_id = state.get('topic_id')
-                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state)
+                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state, auto_resume=True)
                     content_types = state.get('content_types', ["text", "photo", "video", "audio", "document", "sticker"])
                     last_id = state['last_id']
                     scanned = state['scanned']

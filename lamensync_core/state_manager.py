@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import logging
 from datetime import datetime
@@ -83,7 +84,8 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
         print("1 - Retomar clonagem no canal de destino salvo")
         print("2 - Usar um canal de destino diferente")
         print("3 - Criar um novo canal de destino")
-        
+        sys.stdout.flush()
+
         choice = timed_input("Escolha uma opção (1-3): ", timeout=120, default="1")
         
         if choice == "1":
@@ -93,8 +95,8 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
                 return state['destination_chat'], state.get('channel_name', 'Canal desconhecido'), state.get('channel_description', 'Descrição não disponível'), True
             except Exception as e:
                 print(f"Erro ao acessar canal de destino salvo: {e}")
-                print("Por favor, selecione outra opção.")
-                return get_destination_option(client, origin_chat, topic_id, None)
+                logging.error(f"Erro ao acessar canal de destino salvo: {e}")
+                raise SystemExit(1)
         
         elif choice == "2":
             destination_chat = input("Digite o ID do canal de destino: ").strip()
