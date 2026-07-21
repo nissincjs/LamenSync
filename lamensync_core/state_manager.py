@@ -5,7 +5,7 @@ from datetime import datetime
 from telethon.tl.functions.channels import GetFullChannelRequest
 
 from lamensync_core.config import RESUME_FILE
-from lamensync_core.ui_helpers import Colors, color_print
+from lamensync_core.ui_helpers import Colors, color_print, timed_input
 
 def save_resume_state(state):
     """Salva o estado atual da clonagem para retomada posterior - SEM MENSAGEM NA TELA"""
@@ -64,17 +64,27 @@ def display_resume_state(state):
     print(f"Erros: {state.get('errors', 'Desconhecido')}")
     print("==============================\n")
 
-def get_destination_option(client, origin_chat, topic_id, state=None):
+def get_destination_option(client, origin_chat, topic_id, state=None, auto_resume=False):
     """Obtém a opção de canal de destino (novo, existente ou retomar)"""
     from lamensync_core.content_handler import create_destination_channel
     
     if state:
+        if auto_resume:
+            try:
+                destination_entity = client.get_input_entity(state['destination_chat'])
+                print(f"Retomando no canal: {state.get('channel_name', 'Desconhecido')}")
+                return state['destination_chat'], state.get('channel_name', 'Canal desconhecido'), state.get('channel_description', 'Descrição não disponível'), True
+            except Exception as e:
+                print(f"Erro ao acessar canal de destino salvo: {e}")
+                logging.error(f"Erro ao acessar canal de destino no auto-resume: {e}")
+                raise SystemExit(1)
+
         color_print("O que você gostaria de fazer com o canal de destino?", Colors.CYAN)
         print("1 - Retomar clonagem no canal de destino salvo")
         print("2 - Usar um canal de destino diferente")
         print("3 - Criar um novo canal de destino")
         
-        choice = input("Escolha uma opção (1-3): ").strip()
+        choice = timed_input("Escolha uma opção (1-3): ", timeout=120, default="1")
         
         if choice == "1":
             try:

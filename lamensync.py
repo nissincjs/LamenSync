@@ -74,7 +74,7 @@ from lamensync_core.config import (
     TEMP_DIR, BATCH_SIZE, BATCH_DELAY, MESSAGE_DELAY_TEXT, MESSAGE_DELAY_MEDIA,
     RECONNECT_EVERY_N, PROGRESS_UPDATE_EVERY_MSGS, PROGRESS_UPDATE_EVERY_SECS, get_api_credentials
 )
-from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info
+from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info, timed_input
 from lamensync_core.time_estimator import TimeEstimator
 from lamensync_core.client_manager import safe_reconnect, ensure_connected, delete_session_files, is_content_protected
 from lamensync_core.menu_finder import get_menu_from_channel
@@ -177,22 +177,16 @@ def main():
             raise SystemExit(1)
 
     try:
-        # Verificar se há um estado salvo
+        auto_resume = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
         state = load_resume_state()
         
         if state:
-            display_resume_state(state)
-            print("Deseja retomar a clonagem de onde parou?")
-            print("1 - Sim, retomar")
-            print("2 - Não, começar nova clonagem")
-            
-            choice = input("Escolha uma opção (1-2): ").strip()
-            
-            if choice == "1":
-                # Retomar clonagem
+            if auto_resume:
+                print("\n[SUPERVISOR] Retomando automaticamente...")
+                display_resume_state(state)
                 origin_chat = state['origin_chat']
                 topic_id = state.get('topic_id')
-                destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state)
+                destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state, auto_resume=True)
                 content_types = state.get('content_types', ["text", "photo", "video", "audio", "document", "sticker"])
                 last_id = state['last_id']
                 scanned = state['scanned']
@@ -200,31 +194,52 @@ def main():
                 ignored = state['ignored']
                 errors = state['errors']
                 menu_found = state.get('menu_found', False)
-                
-                print(f"\nRetomando clonagem da mensagem {last_id}...")
+                print(f"Retomando clonagem a partir da mensagem {last_id}...")
             else:
-                # Começar nova clonagem
-                delete_resume_state()
-                origin_chat, topic_id = get_chat_input()
-                destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, None)
+                display_resume_state(state)
+                print("Deseja retomar a clonagem de onde parou?")
+                print("1 - Sim, retomar")
+                print("2 - Não, começar nova clonagem")
                 
-                if is_content_protected(client, origin_chat):
-                    color_print("\n[ ATENÇÃO ]", Colors.WARNING)
-                    print("Este chat tem proteção de conteúdo ativada!")
-                    print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
-                    print("Para melhor performance, desative 'Restringir salvamento de conteúdo' no chat original.\n")
-                    cont = input("Deseja continuar mesmo assim? (s/n): ").strip().lower()
-                    if cont not in ("s", "sim", "y", "yes"):
-                        print("Operação cancelada pelo usuário.")
-                        return
+                choice = timed_input("Escolha uma opção (1-2): ", timeout=120, default="1")
                 
-                content_types = select_content_type()
-                last_id = 0
-                scanned = 0
-                cloned = 0
-                ignored = 0
-                errors = 0
-                menu_found = False
+                if choice == "1":
+                    # Retomar clonagem
+                    origin_chat = state['origin_chat']
+                    topic_id = state.get('topic_id')
+                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state)
+                    content_types = state.get('content_types', ["text", "photo", "video", "audio", "document", "sticker"])
+                    last_id = state['last_id']
+                    scanned = state['scanned']
+                    cloned = state['cloned']
+                    ignored = state['ignored']
+                    errors = state['errors']
+                    menu_found = state.get('menu_found', False)
+                    
+                    print(f"\nRetomando clonagem da mensagem {last_id}...")
+                else:
+                    # Começar nova clonagem
+                    delete_resume_state()
+                    origin_chat, topic_id = get_chat_input()
+                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, None)
+                    
+                    if is_content_protected(client, origin_chat):
+                        color_print("\n[ ATENÇÃO ]", Colors.WARNING)
+                        print("Este chat tem proteção de conteúdo ativada!")
+                        print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
+                        print("Para melhor performance, desative 'Restringir salvamento de conteúdo' no chat original.\n")
+                        cont = input("Deseja continuar mesmo assim? (s/n): ").strip().lower()
+                        if cont not in ("s", "sim", "y", "yes"):
+                            print("Operação cancelada pelo usuário.")
+                            return
+                    
+                    content_types = select_content_type()
+                    last_id = 0
+                    scanned = 0
+                    cloned = 0
+                    ignored = 0
+                    errors = 0
+                    menu_found = False
         else:
             # Não há estado salvo, começar nova clonagem
             origin_chat, topic_id = get_chat_input()

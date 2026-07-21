@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import logging
@@ -35,6 +36,7 @@ def supervised_main(main_func):
         try:
             attempt += 1
             if attempt > 1:
+                os.environ["LAMENSYNC_AUTO_RESUME"] = "1"
                 # Limpa timestamps antigos
                 now = datetime.now()
                 cutoff = now - timedelta(seconds=CRASH_WINDOW_SECONDS)

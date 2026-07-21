@@ -1,6 +1,7 @@
 import os
 import sys
 import shutil
+import select
 
 from lamensync_core.updater import get_current_version
 
@@ -81,3 +82,19 @@ def print_info():
     color_print("Use apenas em canais dos quais voce e proprietario ou tem autorizacao.", Colors.WARNING)
     print("Pressione Ctrl+C a qualquer momento para interromper com seguranca.")
     print("O progresso e salvo automaticamente e pode ser retomado depois.\n")
+
+
+def timed_input(prompt, timeout=120, default=None):
+    if not sys.stdin.isatty():
+        if default is not None:
+            print(f"{prompt}[STDIN nao interativo, usando padrao: {default}]")
+        return default
+
+    print(prompt, end='', flush=True)
+    rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+    if rlist:
+        return sys.stdin.readline().strip()
+    print()
+    if default is not None:
+        print(f"[TIMEOUT] Nenhuma resposta em {timeout}s. Usando padrao: {default}")
+    return default
