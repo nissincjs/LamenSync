@@ -84,7 +84,7 @@ from lamensync_core.state_manager import (
 )
 from lamensync_core.content_handler import get_chat_input, select_content_type
 from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
-from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail
+from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail, send_media_robust
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
 
 
@@ -339,206 +339,145 @@ def main():
                             entities = message.entities or []
 
                         sent = False
+                        media_attempted = None
 
-                        def _send_media(media, supports_streaming=False, thumb=None):
-                            action = "Upload" if isinstance(media, str) else "Sending"
-                            cb = _cb(action)
-                            kwargs = dict(
-                                caption=caption,
-                                supports_streaming=supports_streaming,
-                                progress_callback=cb
-                            )
-                            if entities:
-                                kwargs["formatting_entities"] = entities
-                            if thumb:
-                                kwargs["thumb"] = thumb
-                            return client.send_file(
-                                destination_entity,
-                                media,
-                                **kwargs
-                            )
+                        def _make_forward_fn(media_attr, **extra_kwargs):
+                            def fn():
+                                kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
+                                if entities:
+                                    kwargs["formatting_entities"] = entities
+                                if extra_kwargs.get("thumb"):
+                                    kwargs["thumb"] = extra_kwargs["thumb"]
+                                if extra_kwargs.get("attributes"):
+                                    kwargs["attributes"] = extra_kwargs["attributes"]
+                                return client.send_file(destination_entity, media_attr, **kwargs)
+                            return fn
+
+                        def _make_upload_fn(**extra_kwargs):
+                            def fn(filepath, extra=None):
+                                kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
+                                if entities:
+                                    kwargs["formatting_entities"] = entities
+                                if extra is not None:
+                                    kwargs["thumb"] = extra
+                                elif extra_kwargs.get("thumb"):
+                                    kwargs["thumb"] = extra_kwargs["thumb"]
+                                if extra_kwargs.get("attributes"):
+                                    kwargs["attributes"] = extra_kwargs["attributes"]
+                                return client.send_file(destination_entity, filepath, **kwargs)
+                            return fn
+
+                        def _make_download_fn(media_attr):
+                            def fn():
+                                return download_media_resumable(client, message.id, media_attr, progress_callback=_cb("Download"))
+                            return fn
 
                         # FOTO
                         if not sent and "photo" in content_types and getattr(message, "photo", None):
                             message_type = "photo"
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.photo, progress_callback=_cb("Download"))
-                                    if p:
-                                        send_with_retries(lambda: _send_media(p))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar foto privada {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: _send_media(message.photo))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.photo, progress_callback=_cb("Download"))
-                                            if p:
-                                                send_with_retries(lambda: _send_media(p))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar foto {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando foto {message.id}: {e}")
+                            media_attempted = True
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption, entities, should_download,
+                                _make_forward_fn(message.photo),
+                                _make_upload_fn(),
+                                _make_download_fn(message.photo),
+                                topic_id
+                            )
+                            errors += err
 
                         # VÍDEO
                         if not sent and "video" in content_types and getattr(message, "video", None):
                             message_type = "video"
+                            media_attempted = True
                             doc_attrs = getattr(message.video, 'attributes', None)
-                            video_thumb = None
 
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
-                                    if p:
-                                        # Tenta extrair thumb nativa, fallback para ffmpeg
-                                        video_thumb = extract_telegram_thumb(client, message.id, message.video)
-                                        if not video_thumb:
-                                            video_thumb = generate_video_thumbnail(p, message.id)
-                                        # Envia como vídeo com streaming e thumbnail
-                                        send_with_retries(lambda: client.send_file(
-                                            destination_entity,
-                                            p,
-                                            caption=caption,
-                                            formatting_entities=entities if entities else None,
-                                            supports_streaming=True,
-                                            thumb=video_thumb,
-                                            attributes=doc_attrs,
-                                            progress_callback=_cb("Upload")
-                                        ))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar vídeo privado {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: _send_media(message.video, True, thumb=video_thumb))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
-                                            if p:
-                                                video_thumb = extract_telegram_thumb(client, message.id, message.video)
-                                                if not video_thumb:
-                                                    video_thumb = generate_video_thumbnail(p, message.id)
-                                                send_with_retries(lambda: client.send_file(
-                                                    destination_entity,
-                                                    p,
-                                                    caption=caption,
-                                                    formatting_entities=entities if entities else None,
-                                                    supports_streaming=True,
-                                                    thumb=video_thumb,
-                                                    attributes=doc_attrs,
-                                                    progress_callback=_cb("Upload")
-                                                ))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar vídeo {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando vídeo {message.id}: {e}")
+                            def _download_and_prep_video():
+                                p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
+                                if not p:
+                                    return None
+                                nonlocal_video_thumb = extract_telegram_thumb(client, message.id, message.video)
+                                if not nonlocal_video_thumb:
+                                    nonlocal_video_thumb = generate_video_thumbnail(p, message.id)
+                                return p, nonlocal_video_thumb
+
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption, entities, should_download,
+                                _make_forward_fn(message.video, supports_streaming=True, attributes=doc_attrs),
+                                _make_upload_fn(supports_streaming=True, attributes=doc_attrs),
+                                _download_and_prep_video,
+                                topic_id
+                            )
+                            errors += err
 
                         # ÁUDIO
                         if not sent and "audio" in content_types and getattr(message, "audio", None):
                             message_type = "audio"
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.audio, progress_callback=_cb("Download"))
-                                    if p:
-                                        send_with_retries(lambda: _send_media(p))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar áudio privado {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: _send_media(message.audio))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.audio, progress_callback=_cb("Download"))
-                                            if p:
-                                                send_with_retries(lambda: _send_media(p))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar áudio {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando áudio {message.id}: {e}")
+                            media_attempted = True
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption, entities, should_download,
+                                _make_forward_fn(message.audio),
+                                _make_upload_fn(),
+                                _make_download_fn(message.audio),
+                                topic_id
+                            )
+                            errors += err
 
                         # DOCUMENTO
                         if not sent and "document" in content_types and getattr(message, "document", None):
                             message_type = "document"
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.document, progress_callback=_cb("Download"))
-                                    if p:
-                                        send_with_retries(lambda: _send_media(p))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar documento privado {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: _send_media(message.document))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.document, progress_callback=_cb("Download"))
-                                            if p:
-                                                send_with_retries(lambda: _send_media(p))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar documento {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando documento {message.id}: {e}")
+                            media_attempted = True
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption, entities, should_download,
+                                _make_forward_fn(message.document),
+                                _make_upload_fn(),
+                                _make_download_fn(message.document),
+                                topic_id
+                            )
+                            errors += err
 
                         # STICKER
                         if not sent and "sticker" in content_types and getattr(message, "sticker", None):
                             message_type = "sticker"
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.sticker, progress_callback=_cb("Download"))
-                                    if p:
-                                        send_with_retries(lambda: client.send_file(destination_entity, p))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar sticker privado {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: client.send_file(destination_entity, message.sticker))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.sticker, progress_callback=_cb("Download"))
-                                            if p:
-                                                send_with_retries(lambda: client.send_file(destination_entity, p))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar sticker {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando sticker {message.id}: {e}")
+                            media_attempted = True
 
-                        # TEXTO
-                        if not sent and "text" in content_types and caption:
+                            def _sticker_forward():
+                                return client.send_file(destination_entity, message.sticker,
+                                                        progress_callback=_cb("Sending"))
+
+                            def _sticker_upload(filepath):
+                                return client.send_file(destination_entity, filepath,
+                                                        progress_callback=_cb("Upload"))
+
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                "", [], should_download,
+                                _sticker_forward,
+                                _sticker_upload,
+                                _make_download_fn(message.sticker),
+                                topic_id
+                            )
+                            errors += err
+
+                        # FALLBACK mídia genérica (apenas se nao identificamos tipo especifico)
+                        if not sent and not media_attempted and getattr(message, "media", None):
+                            message_type = "media"
+                            media_attempted = True
+                            sent, err, destination_entity = send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption, entities, should_download,
+                                _make_forward_fn(message.media),
+                                _make_upload_fn(),
+                                _make_download_fn(message.media),
+                                topic_id
+                            )
+                            errors += err
+
+                        # TEXTO (apenas mensagens puramente de texto, sem midia)
+                        if not sent and "text" in content_types and caption and not media_attempted:
                             message_type = "text"
                             def _send_text():
                                 if entities:
@@ -552,41 +491,18 @@ def main():
                                 errors += 1
                                 logging.error(f"Erro enviando texto {message.id}: {e}")
 
-                        # FALLBACK mídia genérica
-                        if not sent and getattr(message, "media", None):
-                            if should_download:
-                                try:
-                                    p = download_media_resumable(client, message.id, message.media, progress_callback=_cb("Download"))
-                                    if p:
-                                        send_with_retries(lambda: _send_media(p))
-                                        sent = True
-                                except Exception as de:
-                                    errors += 1
-                                    logging.error(f"Erro baixar/reenviar mídia privada {message.id}: {de}")
-                            else:
-                                try:
-                                    send_with_retries(lambda: _send_media(message.media))
-                                    sent = True
-                                except Exception as e:
-                                    if "protected" in str(e).lower() or "restricted" in str(e).lower():
-                                        try:
-                                            p = download_media_resumable(client, message.id, message.media, progress_callback=_cb("Download"))
-                                            if p:
-                                                send_with_retries(lambda: _send_media(p))
-                                                sent = True
-                                        except Exception as de:
-                                            errors += 1
-                                            logging.error(f"Erro baixar/reenviar mídia {message.id}: {de}")
-                                    else:
-                                        errors += 1
-                                        logging.error(f"Erro enviando mídia genérica {message.id}: {e}")
-
                         if sent:
                             cloned += 1
-                            # Limpeza do arquivo baixado após envio bem-sucedido
                             clean_temp_dir()
                         else:
-                            ignored += 1
+                            if media_attempted:
+                                errors += 1
+                                logging.error(f"Falha total ao enviar midia da msg {message.id} "
+                                              f"(tipo: {message_type}). Estado salvo. "
+                                              f"O supervisor vai reiniciar.")
+                                raise SystemExit(3)
+                            else:
+                                ignored += 1
 
                         # Delay dinâmico: texto 2s, mídia/download 3s
                         msg_delay = MESSAGE_DELAY_TEXT if message_type == "text" else MESSAGE_DELAY_MEDIA

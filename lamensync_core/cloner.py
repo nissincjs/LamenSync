@@ -1,11 +1,12 @@
 import os
+import sys
 import time
 import logging
 import subprocess
 from telethon.errors.rpcerrorlist import FloodWaitError
 
 from lamensync_core.config import TEMP_DIR
-from lamensync_core.client_manager import safe_reconnect
+from lamensync_core.client_manager import safe_reconnect, ensure_connected
 
 
 def clean_temp_dir():
@@ -272,3 +273,141 @@ def download_media_resumable(client, message_id, media_attr, progress_callback=N
         # Arquivo parcial permanece em disco para resume futuro
         logging.error(f"Download resumível falhou (msg {message_id}): {e}")
         return None
+
+
+def refetch_message(client, origin_chat, message_id, topic_id=None):
+    """
+    Re-fetch uma mensagem especifica do Telegram para obter referencias de
+    arquivo frescas (file references nao expiradas).
+
+    Returns:
+        Objeto Message com referencia fresca, ou None em caso de falha.
+    """
+    try:
+        kwargs = dict(ids=message_id)
+        results = client.get_messages(origin_chat, **kwargs)
+        if results and len(results) > 0:
+            return results[0]
+        return None
+    except Exception as e:
+        logging.error(f"Falha ao re-fetch mensagem {message_id}: {e}")
+        return None
+
+
+def send_media_robust(client, destination_entity, origin_chat, message,
+                      caption, entities, should_download,
+                      send_forward_fn, send_upload_fn, download_fn,
+                      topic_id=None, max_attempts=5):
+    """
+    Envio robusto de midia com multiplos niveis de fallback progressivo.
+
+    Estrategia por tentativa:
+    1. Se should_download=True: download local + upload (pula forward)
+    2. Tentativa 1 (normal): forward/enviar direto
+    3. Se erro de "file reference expired": re-fetch da mensagem para obter
+       referencia fresca + retry do forward
+    4. Fallback universal: download local + upload (resolve protegido,
+       referencia expirada, e a maioria dos outros erros)
+    5. Com backoff exponencial entre tentativas: 2s, 4s, 8s, 16s, 32s
+
+    Se TODAS as tentativas falharem (incluindo download+upload),
+    levanta SystemExit(3) para que o supervisor reinicie o script.
+    O estado salvo garante que a mensagem sera retentada no restart.
+
+    Args:
+        client: TelegramClient conectado
+        destination_entity: Entidade do canal de destino
+        origin_chat: ID do chat de origem
+        message: Objeto Message completo do Telethon
+        caption: Texto da legenda
+        entities: Entidades de formatacao da legenda
+        should_download: Se True, sempre baixa e faz upload (modo forçado)
+        send_forward_fn: callable() que envia a midia por forward/referencia
+        send_upload_fn: callable(filepath) que faz upload de arquivo local
+        download_fn: callable() que baixa a midia e retorna filepath ou None
+        topic_id: ID do topico (se aplicavel)
+        max_attempts: Numero maximo de tentativas antes de desistir
+
+    Returns:
+        (sent: bool, errors_increment: int, destination_entity: object)
+    """
+    force_download = should_download
+    last_error_str = ""
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if force_download:
+                result = download_fn()
+                if isinstance(result, tuple):
+                    filepath, extra = result
+                else:
+                    filepath, extra = result, None
+
+                if filepath:
+                    if extra is not None:
+                        send_upload_fn(filepath, extra)
+                    else:
+                        send_upload_fn(filepath)
+                    return True, 0, destination_entity
+                else:
+                    raise RuntimeError(f"Download retornou None (msg {message.id})")
+            else:
+                send_forward_fn()
+                return True, 0, destination_entity
+
+        except FloodWaitError as e:
+            logging.warning(f"FloodWait {e.seconds}s na tentativa {attempt}/{max_attempts}")
+            time.sleep(e.seconds)
+            last_error_str = str(e)
+            # FloodWait nao eh erro permanente -- continua tentando
+            continue
+
+        except Exception as e:
+            last_error_str = str(e).lower()
+            logging.error(f"Falha ao enviar midia msg {message.id} "
+                          f"(tentativa {attempt}/{max_attempts}): {e}")
+
+            if "file reference" in last_error_str or "expired" in last_error_str:
+                fresh_msg = refetch_message(client, origin_chat, message.id,
+                                           topic_id)
+                if fresh_msg:
+                    message = fresh_msg
+                    media_type = _guess_media_type(message)
+                    if media_type:
+                        setattr(message, media_type,
+                                getattr(fresh_msg, media_type, None))
+                    force_download = False
+                    logging.info(f"Referencia de arquivo atualizada para "
+                                 f"msg {message.id}, retrying forward...")
+                    continue
+
+            force_download = True
+
+            if attempt < max_attempts:
+                wait = min(2 ** attempt, 60)
+                logging.info(f"Aguardando {wait}s antes da proxima tentativa "
+                             f"para msg {message.id}...")
+                time.sleep(wait)
+                ok, new_entity = ensure_connected(client, destination_entity)
+                if ok:
+                    destination_entity = new_entity
+
+            continue
+
+    logging.critical(f"Todas as {max_attempts} tentativas falharam para "
+                     f"msg {message.id}. Ultimo erro: {last_error_str}")
+    raise SystemExit(3)
+
+
+def _guess_media_type(message):
+    """
+    Detecta qual o tipo de midia principal da mensagem.
+
+    Returns:
+        String com o nome do atributo ('video', 'photo', 'audio',
+        'document', 'sticker') ou None se nao houver midia conhecida.
+    """
+    for attr in ('video', 'photo', 'audio', 'document', 'sticker'):
+        if getattr(message, attr, None):
+            return attr
+    return None
