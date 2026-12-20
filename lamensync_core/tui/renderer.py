@@ -216,10 +216,15 @@ class Renderer:
         fill = max(0, width - 3 - display_width(label))
         return f"{tl}{h}{label}{h * fill}{tr}"
 
-    def _box_line(self, content, width):
+    def _sided_line(self, content, width, border_color="cyan"):
         tl, tr, bl, br, v, h = self._box_chars()
+        left = self.colorize(v, border_color)
+        right = self.colorize(v, border_color)
+        return f"{left} {content} {right}"
+
+    def _box_line(self, content, width):
         inner = max(1, width - 4)
-        return f"{v} {pad_text(content, inner)} {v}"
+        return self._sided_line(pad_text(content, inner), width)
 
     def _box_bottom(self, width):
         tl, tr, bl, br, v, h = self._box_chars()
@@ -280,10 +285,10 @@ class Renderer:
                     content = ">" + content[1:]
             elif self.t.color and (checked is True or item.get("action")):
                 content = self.colorize(content, "green")
-            lines.append(f"{v} {content} {v}")
+            lines.append(self._sided_line(content, width))
         if need_scroll:
             scroll_txt = f"... {start + 1}-{end} de {total}"
-            lines.append(self.colorize(f"{v} {pad_text(scroll_txt, inner)} {v}", "dim"))
+            lines.append(self.colorize(self._sided_line(pad_text(scroll_txt, inner), width), "dim"))
         lines.append(self.colorize(self._box_bottom(width), "cyan"))
         return lines[:max_rows]
 
@@ -309,7 +314,7 @@ class Renderer:
         lines = [
             self.colorize(self._box_top(label, width), "cyan"),
             self._box_line(full, width),
-            self._box_bottom(width),
+            self.colorize(self._box_bottom(width), "cyan"),
         ]
         hint = self.prompt.get("hint")
         if hint:
