@@ -3,6 +3,7 @@ import sys
 import time
 import logging
 import subprocess
+import mimetypes
 from telethon.errors.rpcerrorlist import FloodWaitError
 
 from lamensync_core.config import TEMP_DIR
@@ -260,6 +261,109 @@ def extract_telegram_thumb(client, message_id, video_attr):
     return None
 
 
+MIME_EXT_MAP = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "audio/ogg": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/flac": ".flac",
+    "audio/x-wav": ".wav",
+    "audio/wav": ".wav",
+    "application/x-tgsticker": ".tgs",
+    "application/x-tgsticker-v2": ".tgs",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "application/gzip": ".gz",
+    "text/plain": ".txt",
+    "application/json": ".json",
+}
+
+
+def _unwrap_media_attr(media_attr):
+    name = type(media_attr).__name__
+    if name == "MessageMediaDocument":
+        return getattr(media_attr, "document", None) or media_attr
+    if name == "MessageMediaPhoto":
+        return getattr(media_attr, "photo", None) or media_attr
+    return media_attr
+
+
+def derive_media_extension(media_attr, original_name=None):
+    media = _unwrap_media_attr(media_attr)
+    name = type(media).__name__
+    if name in ("Photo", "PhotoEmpty"):
+        return ".jpg"
+
+    mime = (getattr(media, "mime_type", None) or getattr(media, "mime", None) or "").lower()
+    ext = MIME_EXT_MAP.get(mime)
+    if not ext and mime:
+        guessed = mimetypes.guess_extension(mime)
+        if guessed:
+            ext = ".jpg" if guessed in (".jpe", ".jpeg") else guessed
+
+    attrs = getattr(media, "attributes", None) or []
+    attr_types = {type(a).__name__ for a in attrs}
+    if not ext:
+        if "DocumentAttributeSticker" in attr_types:
+            if "tgsticker" in mime:
+                ext = ".tgs"
+            elif "webm" in mime:
+                ext = ".webm"
+            else:
+                ext = ".webp"
+        elif "DocumentAttributeVideo" in attr_types:
+            ext = ".mp4"
+        elif "DocumentAttributeAudio" in attr_types:
+            voice = any(
+                type(a).__name__ == "DocumentAttributeAudio" and getattr(a, "voice", False)
+                for a in attrs
+            )
+            ext = ".ogg" if voice else ".mp3"
+        elif "DocumentAttributeImageSize" in attr_types:
+            ext = ".jpg"
+
+    if not ext and original_name:
+        original_ext = os.path.splitext(original_name)[1]
+        if original_ext:
+            ext = original_ext
+    return ext or ""
+
+
+def derive_media_filename(message_id, media_attr):
+    media = _unwrap_media_attr(media_attr)
+    original_name = getattr(media, "file_name", None)
+    if not original_name:
+        for attr in getattr(media, "attributes", None) or []:
+            file_name = getattr(attr, "file_name", None)
+            if file_name:
+                original_name = file_name
+                break
+
+    ext = derive_media_extension(media_attr, original_name)
+    if original_name:
+        safe_name = os.path.basename(original_name)
+        safe_name = "".join(c for c in safe_name if c.isalnum() or c in "._-() ")
+        safe_name = safe_name.strip()
+        if safe_name:
+            base, current_ext = os.path.splitext(safe_name)
+            if not current_ext and ext:
+                safe_name = safe_name + ext
+            return f"msg_{message_id}_{safe_name}"
+    return f"msg_{message_id}{ext}"
+
+
 def download_media_resumable(client, message_id, media_attr, progress_callback=None):
     """
     Download de mídia com suporte a resume automático usando iter_download.
@@ -279,38 +383,17 @@ def download_media_resumable(client, message_id, media_attr, progress_callback=N
         O arquivo parcial permanece no disco para retomada futura.
     """
     try:
-        # Determina o nome do arquivo: nome original > mime_type > sem extensão
-        original_name = getattr(media_attr, "file_name", None)
-        if not original_name and hasattr(media_attr, "attributes"):
-            for attr in media_attr.attributes:
-                if hasattr(attr, "file_name") and attr.file_name:
-                    original_name = attr.file_name
-                    break
-
-        if original_name:
-            # Sanitiza o nome: remove caracteres perigosos, prefixa com msg_id
-            safe_name = os.path.basename(original_name)
-            # Remove caracteres inválidos para sistema de arquivos
-            safe_name = "".join(c for c in safe_name if c.isalnum() or c in "._-() ")
-            safe_name = safe_name.strip()
-            if not safe_name:
-                safe_name = f"msg_{message_id}"
-            else:
-                safe_name = f"msg_{message_id}_{safe_name}"
-        else:
-            # Fallback: derivar extensão do mime_type
-            mime = getattr(media_attr, "mime_type", "")
-            ext_map = {
-                "video/mp4": ".mp4", "video/webm": ".webm", "video/x-matroska": ".mkv",
-                "audio/ogg": ".ogg", "audio/mp3": ".mp3", "audio/mpeg": ".mp3",
-                "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
-                "application/pdf": ".pdf", "application/zip": ".zip",
-                "application/x-rar-compressed": ".rar",
-            }
-            ext = ext_map.get(mime, "")
-            safe_name = f"msg_{message_id}{ext}"
-
+        safe_name = derive_media_filename(message_id, media_attr)
         filepath = os.path.join(TEMP_DIR, safe_name)
+
+        # Remove arquivo legado sem extensao (ex.: msg_171605) de versoes antigas
+        legacy_path = os.path.join(TEMP_DIR, f"msg_{message_id}")
+        if legacy_path != filepath and os.path.exists(legacy_path):
+            try:
+                os.remove(legacy_path)
+            except Exception:
+                pass
+
         offset = 0
 
         # Tenta obter o tamanho total do arquivo via media_attr.size

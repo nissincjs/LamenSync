@@ -93,7 +93,10 @@ from lamensync_core.cloner import (
     is_webpage_media,
 )
 from lamensync_core.media_fallback import try_public_web_download
-from lamensync_core.text_utils import utf16_len, split_text_entities, MEDIA_CAPTION_LIMIT, TEXT_LIMIT
+from lamensync_core.text_utils import (
+    utf16_len, split_text_entities, split_media_caption,
+    MEDIA_CAPTION_LIMIT, TEXT_LIMIT,
+)
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
 
 
@@ -305,27 +308,35 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         caption = message.text or ""
                         entities = message.entities or []
 
-                    media_caption = caption
-                    media_entities = entities
-                    extra_text_chunks = []
-                    caption_safe_limit = max(100, MEDIA_CAPTION_LIMIT - 24)
-                    if caption and utf16_len(caption) > caption_safe_limit:
-                        media_caption = ""
-                        media_entities = []
-                        extra_text_chunks = split_text_entities(
-                            caption, entities or [], TEXT_LIMIT
-                        )
-                        logging.warning(
-                            f"Legenda da msg {message.id} excede {caption_safe_limit} "
-                            f"unidades; enviando mídia sem legenda e texto em "
-                            f"{len(extra_text_chunks)} bloco(s)."
-                        )
-                        print(f"\n  [LEGENDA LONGA] Msg {message.id}: mídia será enviada sem "
-                              f"legenda e o texto em {len(extra_text_chunks)} mensagem(ns).")
-
                     unsupported_reason = get_unsupported_media_reason(message)
                     webpage_media = is_webpage_media(message)
                     skip_media = bool(unsupported_reason) or webpage_media
+
+                    caption_state = {'text': caption, 'entities': entities}
+                    extra_text_chunks = []
+                    caption_safe_limit = max(100, MEDIA_CAPTION_LIMIT - 24)
+                    has_media_to_send = (
+                        not webpage_media and
+                        (any(getattr(message, a, None) for a in
+                             ("photo", "video", "audio", "document", "sticker"))
+                         or bool(getattr(message, "media", None)))
+                    )
+                    if (has_media_to_send and caption
+                            and utf16_len(caption) > caption_safe_limit):
+                        head_text, head_entities, followups = split_media_caption(
+                            caption, entities or [], caption_safe_limit, TEXT_LIMIT
+                        )
+                        caption_state['text'] = head_text
+                        caption_state['entities'] = head_entities
+                        extra_text_chunks = followups
+                        logging.warning(
+                            f"Legenda da msg {message.id} excede {caption_safe_limit} "
+                            f"unidades; enviando primeira parte na mídia e restante em "
+                            f"{len(extra_text_chunks)} bloco(s)."
+                        )
+                        print(f"\n  [LEGENDA LONGA] Msg {message.id}: primeira parte da legenda "
+                              f"vai na mídia e o restante em {len(extra_text_chunks)} "
+                              f"mensagem(ns) abaixo.")
 
                     sent = False
                     media_attempted = None
@@ -336,7 +347,8 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                               f"tentando fallback web...")
                         if _send_via_public_fallback(
                             client, origin_chat, message.id, destination_entity,
-                            media_caption, media_entities, destination_topic_id
+                            caption_state['text'], caption_state['entities'],
+                            destination_topic_id
                         ):
                             sent = True
                             message_type = "web_fallback"
@@ -344,9 +356,10 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                     def _make_forward_fn(media_attr, **extra_kwargs):
                         def fn():
-                            kwargs = dict(caption=media_caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
-                            if media_entities:
-                                kwargs["formatting_entities"] = media_entities
+                            kwargs = dict(caption=caption_state['text'], supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
+                            cur_entities = caption_state['entities']
+                            if cur_entities:
+                                kwargs["formatting_entities"] = cur_entities
                             if extra_kwargs.get("thumb"):
                                 kwargs["thumb"] = extra_kwargs["thumb"]
                             if extra_kwargs.get("attributes"):
@@ -358,15 +371,24 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                     def _make_upload_fn(**extra_kwargs):
                         def fn(filepath, extra=None):
-                            kwargs = dict(caption=media_caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
-                            if media_entities:
-                                kwargs["formatting_entities"] = media_entities
+                            kwargs = dict(caption=caption_state['text'], supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
+                            cur_entities = caption_state['entities']
+                            if cur_entities:
+                                kwargs["formatting_entities"] = cur_entities
                             if extra is not None:
                                 kwargs["thumb"] = extra
                             elif extra_kwargs.get("thumb"):
                                 kwargs["thumb"] = extra_kwargs["thumb"]
                             if extra_kwargs.get("attributes"):
                                 kwargs["attributes"] = extra_kwargs["attributes"]
+                            if extra_kwargs.get("mime_type"):
+                                kwargs["mime_type"] = extra_kwargs["mime_type"]
+                            if extra_kwargs.get("force_document") is not None:
+                                kwargs["force_document"] = extra_kwargs["force_document"]
+                            if extra_kwargs.get("voice_note"):
+                                kwargs["voice_note"] = True
+                            if extra_kwargs.get("video_note"):
+                                kwargs["video_note"] = True
                             if destination_topic_id is not None:
                                 kwargs["reply_to"] = destination_topic_id
                             return client.send_file(destination_entity, filepath, **kwargs)
@@ -377,17 +399,42 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                             return download_media_resumable(client, message.id, media_attr, progress_callback=_cb("Download"))
                         return fn
 
+                    def _robust_send(forward_fn, upload_fn, download_fn):
+                        try:
+                            return send_media_robust(
+                                client, destination_entity, origin_chat, message,
+                                caption_state['text'], caption_state['entities'],
+                                should_download,
+                                forward_fn, upload_fn, download_fn, topic_id
+                            )
+                        except PermanentMediaError as e:
+                            if "caption" in (e.reason or "") and caption_state['text']:
+                                logging.warning(
+                                    f"Telegram rejeitou a legenda da msg {message.id}; "
+                                    f"reenviando mídia sem legenda e texto abaixo."
+                                )
+                                print(f"\n  [AVISO] Legenda rejeitada na msg {message.id}; "
+                                      f"reenviando mídia sem legenda e o texto abaixo.")
+                                head_text = caption_state['text']
+                                head_entities = caption_state['entities'] or []
+                                caption_state['text'] = ""
+                                caption_state['entities'] = []
+                                extra_text_chunks.insert(0, (head_text, head_entities))
+                                return send_media_robust(
+                                    client, destination_entity, origin_chat, message,
+                                    "", [], should_download,
+                                    forward_fn, upload_fn, download_fn, topic_id
+                                )
+                            raise
+
                     # FOTO
                     if not sent and not skip_media and "photo" in content_types and getattr(message, "photo", None):
                         message_type = "photo"
                         media_attempted = True
-                        sent, err, destination_entity = send_media_robust(
-                            client, destination_entity, origin_chat, message,
-                            caption, entities, should_download,
+                        sent, err, destination_entity = _robust_send(
                             _make_forward_fn(message.photo),
-                            _make_upload_fn(),
-                            _make_download_fn(message.photo),
-                            topic_id
+                            _make_upload_fn(mime_type="image/jpeg", force_document=False),
+                            _make_download_fn(message.photo)
                         )
                         errors += err
 
@@ -396,6 +443,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         message_type = "video"
                         media_attempted = True
                         doc_attrs = getattr(message.video, 'attributes', None)
+                        video_mime = getattr(message.video, 'mime_type', None) or "video/mp4"
 
                         def _download_and_prep_video():
                             p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
@@ -406,13 +454,10 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                                 nonlocal_video_thumb = generate_video_thumbnail(p, message.id)
                             return p, nonlocal_video_thumb
 
-                        sent, err, destination_entity = send_media_robust(
-                            client, destination_entity, origin_chat, message,
-                            caption, entities, should_download,
+                        sent, err, destination_entity = _robust_send(
                             _make_forward_fn(message.video, supports_streaming=True, attributes=doc_attrs),
-                            _make_upload_fn(supports_streaming=True, attributes=doc_attrs),
-                            _download_and_prep_video,
-                            topic_id
+                            _make_upload_fn(supports_streaming=True, attributes=doc_attrs, mime_type=video_mime),
+                            _download_and_prep_video
                         )
                         errors += err
 
@@ -420,13 +465,23 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                     if not sent and not skip_media and "audio" in content_types and getattr(message, "audio", None):
                         message_type = "audio"
                         media_attempted = True
-                        sent, err, destination_entity = send_media_robust(
-                            client, destination_entity, origin_chat, message,
-                            caption, entities, should_download,
+                        audio_attrs = getattr(message.audio, 'attributes', None)
+                        audio_mime = getattr(message.audio, 'mime_type', None)
+                        is_voice = any(
+                            type(a).__name__ == "DocumentAttributeAudio" and getattr(a, "voice", False)
+                            for a in (audio_attrs or [])
+                        )
+                        upload_audio_kwargs = {}
+                        if audio_attrs:
+                            upload_audio_kwargs['attributes'] = audio_attrs
+                        if audio_mime:
+                            upload_audio_kwargs['mime_type'] = audio_mime
+                        if is_voice:
+                            upload_audio_kwargs['voice_note'] = True
+                        sent, err, destination_entity = _robust_send(
                             _make_forward_fn(message.audio),
-                            _make_upload_fn(),
-                            _make_download_fn(message.audio),
-                            topic_id
+                            _make_upload_fn(**upload_audio_kwargs),
+                            _make_download_fn(message.audio)
                         )
                         errors += err
 
@@ -434,13 +489,17 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                     if not sent and not skip_media and "document" in content_types and getattr(message, "document", None):
                         message_type = "document"
                         media_attempted = True
-                        sent, err, destination_entity = send_media_robust(
-                            client, destination_entity, origin_chat, message,
-                            caption, entities, should_download,
+                        document_attrs = getattr(message.document, 'attributes', None)
+                        document_mime = getattr(message.document, 'mime_type', None)
+                        upload_doc_kwargs = {'force_document': True}
+                        if document_attrs:
+                            upload_doc_kwargs['attributes'] = document_attrs
+                        if document_mime:
+                            upload_doc_kwargs['mime_type'] = document_mime
+                        sent, err, destination_entity = _robust_send(
                             _make_forward_fn(message.document),
-                            _make_upload_fn(),
-                            _make_download_fn(message.document),
-                            topic_id
+                            _make_upload_fn(**upload_doc_kwargs),
+                            _make_download_fn(message.document)
                         )
                         errors += err
 
@@ -457,6 +516,12 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                         def _sticker_upload(filepath):
                             kwargs = dict(progress_callback=_cb("Upload"))
+                            sticker_attrs = getattr(message.sticker, "attributes", None)
+                            sticker_mime = getattr(message.sticker, "mime_type", None)
+                            if sticker_attrs:
+                                kwargs["attributes"] = sticker_attrs
+                            if sticker_mime:
+                                kwargs["mime_type"] = sticker_mime
                             if destination_topic_id is not None:
                                 kwargs["reply_to"] = destination_topic_id
                             return client.send_file(destination_entity, filepath, **kwargs)
@@ -474,20 +539,42 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                     if not sent and not skip_media and not media_attempted and getattr(message, "media", None):
                         message_type = "media"
                         media_attempted = True
-                        sent, err, destination_entity = send_media_robust(
-                            client, destination_entity, origin_chat, message,
-                            media_caption, media_entities, should_download,
-                            _make_forward_fn(message.media),
-                            _make_upload_fn(),
-                            _make_download_fn(message.media),
-                            topic_id
+                        media_obj = message.media
+                        media_type_name = type(media_obj).__name__
+                        if media_type_name == "MessageMediaDocument":
+                            inner = getattr(media_obj, "document", None) or media_obj
+                        elif media_type_name == "MessageMediaPhoto":
+                            inner = getattr(media_obj, "photo", None) or media_obj
+                        else:
+                            inner = media_obj
+                        inner_name = type(inner).__name__
+                        fb_upload_kwargs = {}
+                        if inner_name in ("Photo", "PhotoEmpty", "MessageMediaPhoto"):
+                            fb_upload_kwargs = {'mime_type': "image/jpeg", 'force_document': False}
+                        else:
+                            inner_attrs = getattr(inner, "attributes", None)
+                            inner_mime = getattr(inner, "mime_type", None)
+                            is_sticker_doc = any(
+                                type(a).__name__ == "DocumentAttributeSticker"
+                                for a in (inner_attrs or [])
+                            )
+                            if inner_attrs:
+                                fb_upload_kwargs['attributes'] = inner_attrs
+                            if inner_mime:
+                                fb_upload_kwargs['mime_type'] = inner_mime
+                            if not is_sticker_doc:
+                                fb_upload_kwargs['force_document'] = True
+                        sent, err, destination_entity = _robust_send(
+                            _make_forward_fn(media_obj),
+                            _make_upload_fn(**fb_upload_kwargs),
+                            _make_download_fn(inner)
                         )
                         errors += err
 
                     # TEXTO (apenas mensagens puramente de texto, sem midia)
                     if not sent and "text" in content_types and caption and not media_attempted:
                         message_type = "text"
-                        text_chunks = extra_text_chunks or split_text_entities(
+                        text_chunks = split_text_entities(
                             caption, entities or [], TEXT_LIMIT
                         )
                         try:
@@ -579,8 +666,12 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                       f"tentando fallback web...")
                 fallback_ok = False
                 if will_clone:
-                    fb_caption = media_caption
-                    fb_entities = media_entities
+                    if 'caption_state' in locals():
+                        fb_caption = caption_state.get('text', '')
+                        fb_entities = caption_state.get('entities') or []
+                    else:
+                        fb_caption = ""
+                        fb_entities = []
                     fb_extra_chunks = extra_text_chunks
                     if "caption" in (e.reason or ""):
                         fb_caption = ""

@@ -50,6 +50,53 @@ def _choose_split_index(text, max_units):
     return end
 
 
+def split_media_caption(text, entities, caption_limit, text_limit=TEXT_LIMIT):
+    """Separa a legenda em (head_text, head_entities, followup_chunks).
+
+    head fica <= caption_limit (vai na midia); o restante e dividido em blocos
+    <= text_limit para enviar logo abaixo. Concatenacao preserva o texto original.
+    """
+    text = text or ""
+    entities = list(entities or [])
+    if not text:
+        return "", [], []
+    if utf16_len(text) <= caption_limit:
+        return text, entities, []
+
+    end = _choose_split_index(text, caption_limit)
+    head_text = text[:end]
+    rest_text = text[end:]
+
+    head_entities = []
+    rest_entities = []
+    for entity in entities:
+        offset = getattr(entity, "offset", 0) or 0
+        length = getattr(entity, "length", 0) or 0
+        if length <= 0:
+            continue
+        e_start = _utf16_to_py(text, offset)
+        e_end = _utf16_to_py(text, offset + length)
+        if e_start < end:
+            ov_end = min(e_end, end)
+            if ov_end > e_start:
+                new_head = copy.copy(entity)
+                new_head.offset = utf16_len(text[:e_start])
+                new_head.length = utf16_len(text[e_start:ov_end])
+                if new_head.length > 0:
+                    head_entities.append(new_head)
+        if e_end > end:
+            ov_start = max(e_start, end)
+            if e_end > ov_start:
+                new_rest = copy.copy(entity)
+                new_rest.offset = utf16_len(text[end:ov_start])
+                new_rest.length = utf16_len(text[ov_start:e_end])
+                if new_rest.length > 0:
+                    rest_entities.append(new_rest)
+
+    followups = split_text_entities(rest_text, rest_entities, text_limit)
+    return head_text, head_entities, followups
+
+
 def split_text_entities(text, entities, max_units):
     """Divide texto em blocos <= max_units preservando entidades de formatacao.
 
