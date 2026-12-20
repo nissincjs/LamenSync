@@ -260,7 +260,9 @@ def _render_selector(topics, cursor, selected, offset, chat_title, visible, mess
     if offset > 0 or end < total_items:
         lines.append(f"(rolagem: {offset + 1}-{end} de {total_items})")
 
-    sys.stdout.write("\n".join(lines) + "\n")
+    # Em modo raw o terminal nao converte \n em \r\n; usamos \r\n explicitamente
+    # para evitar o efeito "escadinha" na renderizacao.
+    sys.stdout.write("\r\n".join(lines) + "\r\n")
     sys.stdout.flush()
 
 
