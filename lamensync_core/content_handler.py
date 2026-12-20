@@ -4,7 +4,7 @@ import logging
 from telethon.tl.functions.channels import CreateChannelRequest, GetFullChannelRequest
 from telethon.errors.rpcerrorlist import FloodWaitError
 
-from lamensync_core.ui_helpers import Colors, color_print
+from lamensync_core.ui_helpers import Colors, color_print, ask_yes_no, ask_option
 from lamensync_core.menu_finder import get_topic_name
 from lamensync_core.topic_selector import is_forum_chat, list_forum_topics, choose_topics
 from lamensync_core.chat_ids import normalize_chat_id
@@ -49,8 +49,8 @@ def get_chat_input(client=None):
         return origin_chat, []
 
     # Fallback: seleção manual de um tópico (fluxo antigo)
-    is_topic = input("É um tópico específico dentro de um grupo/supergrupo? (s/n): ").strip().lower()
-    if is_topic in ('s', 'sim', 'y', 'yes'):
+    is_topic = ask_yes_no("É um tópico específico dentro de um grupo/supergrupo?", default="n")
+    if is_topic == 's':
         topic_id_str = input("Digite o ID do tópico (o número do tópico): ").strip()
         try:
             topic_id = int(topic_id_str)
@@ -126,7 +126,7 @@ def select_content_type():
     print("5 - Apenas documentos")
     print("6 - Apenas texto")
     print("7 - Apenas stickers")
-    choice = input("\nEscolha (1-7, default=1): ").strip() or "1"
+    choice = ask_option("\nEscolha (1-7)", [str(i) for i in range(1, 8)], default="1")
     mapping = {
         "1": ["text", "photo", "video", "audio", "document", "sticker"],
         "2": ["photo"],
@@ -136,7 +136,4 @@ def select_content_type():
         "6": ["text"],
         "7": ["sticker"],
     }
-    if choice in mapping:
-        return mapping[choice]
-    print("Opção inválida.")
-    return select_content_type()
+    return mapping[choice]

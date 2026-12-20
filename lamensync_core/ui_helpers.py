@@ -93,8 +93,53 @@ def timed_input(prompt, timeout=120, default=None):
     print(prompt, end='', flush=True)
     rlist, _, _ = select.select([sys.stdin], [], [], timeout)
     if rlist:
-        return sys.stdin.readline().strip()
+        line = sys.stdin.readline()
+        value = line.strip()
+        if not value and default is not None:
+            return str(default)
+        return value
     print()
     if default is not None:
         print(f"[TIMEOUT] Nenhuma resposta em {timeout}s. Usando padrao: {default}")
     return default
+
+
+YES_VALUES = {"s", "sim", "y", "yes"}
+NO_VALUES = {"n", "nao", "não", "no"}
+
+
+def ask_yes_no(prompt, default="s"):
+    """Pergunta s/n. Enter vazio escolhe o padrao (default). Retorna 's' ou 'n'."""
+    default = "s" if str(default).strip().lower() in YES_VALUES else "n"
+    full_prompt = f"{prompt} (s/n) [{default}]: "
+    while True:
+        try:
+            raw = input(full_prompt).strip().lower()
+        except EOFError:
+            print()
+            return default
+        if not raw:
+            return default
+        if raw in YES_VALUES:
+            return "s"
+        if raw in NO_VALUES:
+            return "n"
+        print("Responda s ou n.")
+
+
+def ask_option(prompt, valid_choices, default="1"):
+    """Pergunta uma opcao. Enter vazio escolhe default; invalido pergunta de novo."""
+    valid = [str(c) for c in valid_choices]
+    default = str(default)
+    full_prompt = f"{prompt} [{default}]: "
+    while True:
+        try:
+            raw = input(full_prompt).strip()
+        except EOFError:
+            print()
+            return default
+        if not raw:
+            return default
+        if raw in valid:
+            return raw
+        print(f"Opção inválida. Escolha entre {', '.join(valid)}.")

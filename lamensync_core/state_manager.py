@@ -6,7 +6,7 @@ from datetime import datetime
 from telethon.tl.functions.channels import GetFullChannelRequest
 
 from lamensync_core.config import RESUME_FILE
-from lamensync_core.ui_helpers import Colors, color_print, timed_input
+from lamensync_core.ui_helpers import Colors, color_print, timed_input, ask_option
 from lamensync_core.chat_ids import normalize_chat_id
 
 
@@ -196,10 +196,7 @@ def configure_destinations(client, origin_chat, topics):
     print("1 - Criar um supergrupo (fórum) com os tópicos dentro (recomendado)")
     print("2 - Criar um canal separado para cada tópico")
     print("3 - Configurar manualmente cada tópico")
-    choice = input("Escolha (1-3, default=1): ").strip() or "1"
-    while choice not in ("1", "2", "3"):
-        print("Opção inválida.")
-        choice = input("Escolha (1-3, default=1): ").strip() or "1"
+    choice = ask_option("Escolha (1-3)", ["1", "2", "3"], default="1")
 
     if choice == "1":
         from lamensync_core.forum_destination import create_destination_supergroup
@@ -230,7 +227,7 @@ def configure_destinations(client, origin_chat, topics):
             print("  1 - Criar novo canal automaticamente")
             print("  2 - Usar canal existente")
             print("  3 - Pular este tópico")
-            opt = input("  Escolha (1-3, default=1): ").strip() or "1"
+            opt = ask_option("  Escolha (1-3)", ["1", "2", "3"], default="1")
             if opt == "1":
                 break
             if opt == "3":
@@ -281,7 +278,7 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
         print("3 - Criar um novo canal de destino")
         sys.stdout.flush()
 
-        choice = timed_input("Escolha uma opção (1-3): ", timeout=120, default="1")
+        choice = timed_input("Escolha uma opção (1-3) [1]: ", timeout=120, default="1")
 
         if choice == "1":
             try:
@@ -319,7 +316,7 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
         print("1 - Criar um novo canal automaticamente")
         print("2 - Usar um canal existente")
 
-        choice = input("Escolha uma opção (1-2): ").strip()
+        choice = ask_option("Escolha uma opção (1-2)", ["1", "2"], default="1")
 
         if choice == "1":
             destination_chat, channel_name, channel_description = create_destination_channel(client, origin_chat, topic_id)

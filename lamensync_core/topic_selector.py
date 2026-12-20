@@ -280,9 +280,11 @@ def _choose_topics_fallback(topics):
 
     while True:
         try:
-            raw = input("\nDigite os números dos tópicos (ex.: 1,3,5 ou 2-4), 'todos' ou 'c' para cancelar: ").strip()
+            raw = input("\nDigite os números dos tópicos (ex.: 1,3,5 ou 2-4), 'todos' ou 'c' para cancelar [Enter = todos]: ").strip()
         except (EOFError, KeyboardInterrupt):
             return None
+        if not raw:
+            return list(topics)
         low = raw.lower()
         if low in ("c", "cancelar", "q", "esc"):
             return None

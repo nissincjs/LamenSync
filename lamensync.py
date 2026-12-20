@@ -74,7 +74,7 @@ from lamensync_core.config import (
     TEMP_DIR, BATCH_SIZE, BATCH_DELAY, MESSAGE_DELAY_TEXT, MESSAGE_DELAY_MEDIA,
     RECONNECT_EVERY_N, PROGRESS_UPDATE_EVERY_MSGS, PROGRESS_UPDATE_EVERY_SECS, get_api_credentials
 )
-from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info, timed_input
+from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info, timed_input, ask_yes_no
 from lamensync_core.time_estimator import TimeEstimator
 from lamensync_core.client_manager import safe_reconnect, ensure_connected, delete_session_files, is_content_protected
 from lamensync_core.menu_finder import get_menu_from_channel
@@ -127,12 +127,11 @@ def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True
     destination = create_destination_channel(client, origin_chat, tid, fail_soft=True)
     if not destination:
         if interactive:
-            try:
-                resp = input(f"Não foi possível criar o canal para '{label}'. "
-                             "Pular este tópico e continuar? (s/n): ").strip().lower()
-            except EOFError:
-                resp = 's'
-            if resp in ('s', 'sim', 'y', 'yes'):
+            resp = ask_yes_no(
+                f"Não foi possível criar o canal para '{label}'. "
+                "Pular este tópico e continuar?", default="s"
+            )
+            if resp == 's':
                 topic_entry['skipped'] = True
                 topic_entry['done'] = True
                 return None
@@ -167,12 +166,11 @@ def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
     )
     if not dest_topic_id:
         if interactive:
-            try:
-                resp = input(f"Não foi possível criar o tópico '{title}'. "
-                             "Pular este tópico e continuar? (s/n): ").strip().lower()
-            except EOFError:
-                resp = 's'
-            if resp in ('s', 'sim', 'y', 'yes'):
+            resp = ask_yes_no(
+                f"Não foi possível criar o tópico '{title}'. "
+                "Pular este tópico e continuar?", default="s"
+            )
+            if resp == 's':
                 topic_entry['skipped'] = True
                 topic_entry['done'] = True
                 return False
@@ -795,20 +793,8 @@ def main():
             if info.get("summary"):
                 print(f"  Novidade: {info['summary']}")
 
-            do_update = False
-            while True:
-                try:
-                    answer = input("Deseja atualizar agora? (s/n) [s]: ").strip().lower()
-                except EOFError:
-                    answer = "n"
-                    print()
-                if answer in ("", "s", "sim", "y", "yes"):
-                    do_update = True
-                    break
-                if answer in ("n", "nao", "não", "no"):
-                    do_update = False
-                    break
-                print("Responda s ou n.")
+            answer = ask_yes_no("Deseja atualizar agora?", default="s")
+            do_update = (answer == "s")
 
             if do_update:
                 print("Atualizando...")
@@ -884,7 +870,7 @@ def main():
                 print("Deseja retomar a clonagem de onde parou?")
                 print("1 - Sim, retomar")
                 print("2 - Não, começar nova clonagem")
-                choice = timed_input("Escolha uma opção (1-2): ", timeout=120, default="1")
+                choice = timed_input("Escolha uma opção (1-2) [1]: ", timeout=120, default="1")
                 resuming = (choice == "1")
                 if resuming:
                     print("\nRetomando clonagem de onde parou...")
@@ -918,8 +904,8 @@ def main():
                 print("Este chat tem proteção de conteúdo ativada!")
                 print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
                 print("Para melhor performance, desative 'Restringir salvamento de conteúdo' no chat original.\n")
-                cont = input("Deseja continuar mesmo assim? (s/n): ").strip().lower()
-                if cont not in ("s", "sim", "y", "yes"):
+                cont = ask_yes_no("Deseja continuar mesmo assim?", default="s")
+                if cont != "s":
                     print("Operação cancelada pelo usuário.")
                     return
 
