@@ -17,7 +17,11 @@ class Colors:
     UNDERLINE = '\033[4m'
 
 def color_supported():
-    return sys.stdout.isatty() and os.environ.get('TERM') != 'dumb'
+    return (
+        sys.stdout.isatty()
+        and os.environ.get('TERM') != 'dumb'
+        and not os.environ.get('NO_COLOR')
+    )
 
 def color_print(text, color=None):
     if color_supported() and color is not None:
@@ -74,6 +78,23 @@ def print_header():
         print(' ' * left_pad + bar)
         print(' ' * left_pad + f"{subtitle:^{art_width}}")
         print(' ' * left_pad + f"{version:^{art_width}}")
+    print()
+
+
+def print_cli_header(label=""):
+    """Cabecalho compacto para comandos de CLI."""
+    version = get_current_version()
+    if color_supported():
+        orange = '\033[38;5;208m'
+        title = f"{orange}🍜 LamenSync{Colors.ENDC} {Colors.BOLD}{version}{Colors.ENDC}"
+        if label:
+            title += f"  {Colors.CYAN}› {label}{Colors.ENDC}"
+        print(title)
+    else:
+        title = f"LamenSync {version}"
+        if label:
+            title += f" > {label}"
+        print(title)
     print()
 
 

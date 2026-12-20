@@ -100,6 +100,44 @@ python lamensync.py
 
 5. Aguarde a conclusao do processo
 
+### Modo CLI (comandos e flags)
+
+Sem argumentos, abre o assistente interativo. Com comandos, vira um CLI scriptavel (o que faltar ele pergunta):
+
+```bash
+python lamensync.py                                  # assistente interativo
+python lamensync.py clone -o 2068756234              # ID com ou sem -100
+python lamensync.py clone -o -1002068756234 \
+  -t 1,151368,171408 -c all -d new --mode forum -y
+python lamensync.py resume --yes
+python lamensync.py topics -o 2068756234 --search jogos
+python lamensync.py update --check
+python lamensync.py doctor
+```
+
+- `-t/--topics`: IDs separados por virgula ou `all`.
+- `-c/--content`: `all` ou `text,photo,video,audio,document,sticker` (tambem aceita 1-7).
+- `-d/--destination`: `new` ou ID de um canal existente.
+- `--mode`: `forum` (supergrupo com topicos), `channels` (um canal por topico) ou `manual`.
+- `-y/--yes`: aceita os padroes recomendados sem perguntar.
+- `--no-update`: nao verifica atualizacoes ao iniciar.
+
+Em Linux/macOS/Termux tambem existe o launcher `./lamensync` (ex.: `./lamensync clone ...`).
+
+### Termux e instalacao automatica
+
+O script instala sozinho as dependencias do `requirements.txt` ao iniciar (tenta `.venv`; se nao for possivel, usa `pip --user`/Termux). No Termux:
+
+```bash
+pkg install python git
+git clone https://github.com/nissincjs/LamenSync.git
+cd LamenSync
+./lamensync doctor
+./lamensync
+```
+
+O `ffmpeg` e opcional (miniaturas de video); no Termux o script oferece instalar via `pkg install ffmpeg`.
+
 ## 🖥️ Interface Grafica (GUI)
 
 - Interface moderna com tema escuro

@@ -2,56 +2,13 @@ import os
 import sys
 import subprocess
 
-# Verificar e iniciar automaticamente no ambiente virtual (.venv)
-def bootstrap_venv():
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    venv_dir = os.path.join(script_dir, ".venv")
-    
-    # Verifica se já está rodando no .venv correto
-    in_venv = sys.prefix != sys.base_prefix
-    if in_venv and os.path.abspath(sys.prefix) == os.path.abspath(venv_dir):
-        return
-
-    # Mensagem única e limpa
-    print("\u2699 Preparando ambiente...", flush=True)
-    
-    # Criar .venv se não existir
-    if not os.path.exists(venv_dir):
-        subprocess.check_call(
-            [sys.executable, "-m", "venv", venv_dir],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        
-    # Caminhos para python/pip do .venv
-    if os.name == "nt":
-        venv_python = os.path.join(venv_dir, "Scripts", "python.exe")
-        venv_pip = os.path.join(venv_dir, "Scripts", "pip.exe")
-    else:
-        venv_python = os.path.join(venv_dir, "bin", "python")
-        venv_pip = os.path.join(venv_dir, "bin", "pip")
-        
-    # Instalar dependências silenciosamente
-    requirements_path = os.path.join(script_dir, "requirements.txt")
-    if os.path.exists(requirements_path):
-        subprocess.check_call(
-            [venv_pip, "install", "-r", requirements_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        
-    # Reiniciar no .venv
-    args = [venv_python] + sys.argv
-    if os.name == "nt":
-        sys.exit(subprocess.run(args).returncode)
-    else:
-        os.execv(venv_python, args)
-
-# Auto inicializar o .venv
-bootstrap_venv()
+# Garante as dependências (autoinstalação universal: venv -> pip --user)
+from lamensync_core.bootstrap import ensure_environment, maybe_install_ffmpeg, is_termux
+ensure_environment()
 
 import logging
 import shutil
 import time
-import os
 import atexit
 from datetime import datetime
 
@@ -62,19 +19,24 @@ from telethon.sync import TelegramClient
 from telethon.errors.rpcerrorlist import FloodWaitError, RPCError, AuthKeyDuplicatedError
 from telethon.tl.types import MessageService
 
+# Importações dos módulos refatorados
+from lamensync_core.config import (
+    TEMP_DIR, BATCH_SIZE, BATCH_DELAY, MESSAGE_DELAY_TEXT, MESSAGE_DELAY_MEDIA,
+    RECONNECT_EVERY_N, PROGRESS_UPDATE_EVERY_MSGS, PROGRESS_UPDATE_EVERY_SECS,
+    LOG_FILE, SESSION_NAME, get_api_credentials
+)
+from lamensync_core.ui_helpers import (
+    Colors, color_print, print_header, print_cli_header, print_info,
+    timed_input, ask_yes_no,
+)
+
 # Configuração de logging
 logging.basicConfig(
-    filename="erros.log",
+    filename=LOG_FILE,
     level=logging.ERROR,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-# Importações dos módulos refatorados
-from lamensync_core.config import (
-    TEMP_DIR, BATCH_SIZE, BATCH_DELAY, MESSAGE_DELAY_TEXT, MESSAGE_DELAY_MEDIA,
-    RECONNECT_EVERY_N, PROGRESS_UPDATE_EVERY_MSGS, PROGRESS_UPDATE_EVERY_SECS, get_api_credentials
-)
-from lamensync_core.ui_helpers import Colors, color_print, print_header, print_info, timed_input, ask_yes_no
 from lamensync_core.time_estimator import TimeEstimator
 from lamensync_core.client_manager import safe_reconnect, ensure_connected, delete_session_files, is_content_protected
 from lamensync_core.menu_finder import get_menu_from_channel
@@ -115,7 +77,14 @@ def _shutdown_gracefully():
     print("\nEncerrado.")
 
 
-atexit.register(_shutdown_gracefully)
+_shutdown_registered = False
+
+
+def _register_shutdown():
+    global _shutdown_registered
+    if not _shutdown_registered:
+        atexit.register(_shutdown_gracefully)
+        _shutdown_registered = True
 
 
 def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True):
@@ -762,59 +731,83 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
     return destination_entity
 
 
-def main():
+def main(cli_options=None):
+    _register_shutdown()
+    opts = cli_options or {}
+    interactive_cli = bool(cli_options)
     reset_progress()
-    print_header()
+
+    auto_resume_env = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
+    assume_yes = bool(opts.get("yes"))
+    compact_label = opts.get("label") or opts.get("command") or ""
+
+    if interactive_cli:
+        print_cli_header(compact_label)
+    else:
+        print_header()
 
     # --- Verificação de ffmpeg ---
     if not shutil.which("ffmpeg"):
-        color_print("[AVISO]", Colors.WARNING)
-        print("ffmpeg não encontrado no sistema.")
-        print("  Miniaturas de vídeo não serão geradas (os vídeos ainda serão enviados).")
-        print("  Instale com: sudo apt install ffmpeg\n")
+        can_prompt = sys.stdin.isatty() and not auto_resume_env
+        maybe_install_ffmpeg(assume_yes=assume_yes and can_prompt)
+        if not shutil.which("ffmpeg"):
+            color_print("[AVISO]", Colors.WARNING)
+            print("ffmpeg não encontrado no sistema.")
+            print("  Miniaturas de vídeo não serão geradas (os vídeos ainda serão enviados).")
+            if is_termux():
+                print("  Instale com: pkg install ffmpeg\n")
+            else:
+                print("  Instale com: sudo apt install ffmpeg\n")
 
     # --- Verificação de atualizações ---
-    print("Verificando atualizações...")
-    auto_resume_env = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
-    if auto_resume_env or not sys.stdin.isatty():
-        print("Verificação interativa de atualização ignorada (modo automático).\n")
-    else:
-        info = get_update_info()
-        if info is None:
-            print("Não foi possível verificar atualizações. Continuando com a versão atual.\n")
-        elif info.get("available"):
-            print("Nova versão disponível no GitHub!")
-            local_line = f"  Versão atual: {info.get('local_version') or get_current_version()}"
-            if info.get("local_commit"):
-                local_line += f" ({info['local_commit']})"
-            print(local_line)
-            remote_line = f"  Nova versão:  {info.get('remote_version') or 'disponível'}"
-            if info.get("remote_commit"):
-                remote_line += f" ({info['remote_commit']})"
-            print(remote_line)
-            if info.get("summary"):
-                print(f"  Novidade: {info['summary']}")
-
-            answer = ask_yes_no("Deseja atualizar agora?", default="s")
-            do_update = (answer == "s")
-
-            if do_update:
-                print("Atualizando...")
-                if auto_update():
-                    restart_script()
-                    return
-                else:
-                    print("Não foi possível atualizar automaticamente.")
-                    print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
-            else:
-                print("Continuando com a versão atual.\n")
+    if not opts.get("no_update"):
+        print("Verificando atualizações...")
+        if auto_resume_env or not sys.stdin.isatty():
+            print("Verificação interativa de atualização ignorada (modo automático).\n")
         else:
-            print("Você está na versão mais recente.\n")
+            info = get_update_info()
+            if info is None:
+                print("Não foi possível verificar atualizações. Continuando com a versão atual.\n")
+            elif info.get("available"):
+                print("Nova versão disponível no GitHub!")
+                local_line = f"  Versão atual: {info.get('local_version') or get_current_version()}"
+                if info.get("local_commit"):
+                    local_line += f" ({info['local_commit']})"
+                print(local_line)
+                remote_line = f"  Nova versão:  {info.get('remote_version') or 'disponível'}"
+                if info.get("remote_commit"):
+                    remote_line += f" ({info['remote_commit']})"
+                print(remote_line)
+                if info.get("summary"):
+                    print(f"  Novidade: {info['summary']}")
 
-    print_info()
+                if assume_yes:
+                    answer = "s"
+                    print("Atualizando automaticamente (--yes)...")
+                else:
+                    answer = ask_yes_no("Deseja atualizar agora?", default="s")
+                if answer == "s":
+                    print("Atualizando...")
+                    if auto_update():
+                        restart_script()
+                        return
+                    else:
+                        print("Não foi possível atualizar automaticamente.")
+                        print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
+                else:
+                    print("Continuando com a versão atual.\n")
+            else:
+                print("Você está na versão mais recente.\n")
+    else:
+        print("Verificação de atualização ignorada (--no-update).\n")
+
+    if not interactive_cli:
+        print_info()
+    else:
+        print("Use apenas em canais dos quais você é proprietário ou tem autorização.\n")
 
     api_id, api_hash = get_api_credentials()
-    session_name = "lamensync_session"
+    session_name = SESSION_NAME
 
     max_session_attempts = 3
     session_attempt = 0
@@ -824,7 +817,7 @@ def main():
         client = TelegramClient(session_name, api_id, api_hash)
 
         try:
-            print(f"Conectando...")
+            print("Conectando...")
             client.start()
 
             if not client.is_connected():
@@ -859,14 +852,22 @@ def main():
             raise SystemExit(1)
 
     try:
-        auto_resume = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
+        auto_resume = auto_resume_env
         saved_state = load_resume_state()
+        resume_only = bool(opts.get("resume_only"))
+
+        if resume_only and not saved_state:
+            print("Nenhum estado salvo para retomar.")
+            return
 
         resuming = False
         if saved_state:
             display_resume_state(saved_state)
             if auto_resume:
                 print("[SUPERVISOR] Retomando automaticamente...")
+                resuming = True
+            elif resume_only or assume_yes:
+                print("\nRetomando clonagem de onde parou...")
                 resuming = True
             else:
                 print("Deseja retomar a clonagem de onde parou?")
@@ -889,13 +890,23 @@ def main():
             if saved_state:
                 delete_resume_state()
 
-            origin_chat, selected_topics = get_chat_input(client)
+            origin_chat, selected_topics = get_chat_input(
+                client,
+                preset_origin=opts.get("origin"),
+                preset_topics=opts.get("topics"),
+                assume_yes=assume_yes,
+            )
             if selected_topics:
                 topics_state = [make_topic_entry(t) for t in selected_topics]
             else:
                 topics_state = [make_topic_entry({"id": None, "title": None})]
 
-            destination_mode = configure_destinations(client, origin_chat, topics_state)
+            destination_mode = configure_destinations(
+                client, origin_chat, topics_state,
+                preset_destination=opts.get("destination"),
+                preset_mode=opts.get("destination_mode"),
+                assume_yes=assume_yes,
+            )
             if all(t.get("skipped") for t in topics_state):
                 print("Nenhum tópico selecionado para clonar. Operação cancelada.")
                 return
@@ -906,12 +917,18 @@ def main():
                 print("Este chat tem proteção de conteúdo ativada!")
                 print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
                 print("Para melhor performance, desative 'Restringir salvamento de conteúdo' no chat original.\n")
-                cont = ask_yes_no("Deseja continuar mesmo assim?", default="s")
-                if cont != "s":
-                    print("Operação cancelada pelo usuário.")
-                    return
+                if assume_yes:
+                    print("Continuando automaticamente (--yes).")
+                else:
+                    cont = ask_yes_no("Deseja continuar mesmo assim?", default="s")
+                    if cont != "s":
+                        print("Operação cancelada pelo usuário.")
+                        return
 
-            content_types = select_content_type()
+            content_types = select_content_type(
+                preset=opts.get("content_types"),
+                assume_yes=assume_yes,
+            )
             state = {
                 'origin_chat': origin_chat,
                 'topics': topics_state,
@@ -941,7 +958,8 @@ def main():
             color_print(f"\n=== [{topic_index + 1}/{total_topics}] Clonando: {label} ===", Colors.CYAN)
 
             destination_chat = _ensure_topic_destination(
-                client, origin_chat, topic_entry, interactive=not auto_resume
+                client, origin_chat, topic_entry,
+                interactive=(not auto_resume and not assume_yes)
             )
             if destination_chat is None:
                 state['last_run'] = datetime.now().isoformat()
@@ -950,7 +968,8 @@ def main():
 
             if state.get('destination_mode') == 'forum':
                 if not _ensure_destination_topic(
-                    client, destination_chat, topic_entry, interactive=not auto_resume
+                    client, destination_chat, topic_entry,
+                    interactive=(not auto_resume and not assume_yes)
                 ):
                     state['last_run'] = datetime.now().isoformat()
                     save_resume_state(state)
@@ -995,5 +1014,5 @@ def main():
 
 
 if __name__ == "__main__":
-    from lamensync_core.supervisor import supervised_main
-    supervised_main(main)
+    from lamensync_core.cli import main as cli_main
+    cli_main(app_main=main)

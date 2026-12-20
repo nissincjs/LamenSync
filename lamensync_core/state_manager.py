@@ -8,6 +8,7 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from lamensync_core.config import RESUME_FILE
 from lamensync_core.ui_helpers import Colors, color_print, timed_input, ask_option
 from lamensync_core.chat_ids import normalize_chat_id
+from lamensync_core.content_handler import create_destination_channel
 
 
 def make_topic_entry(topic):
@@ -171,7 +172,8 @@ def display_resume_state(state):
     print("==============================\n")
 
 
-def configure_destinations(client, origin_chat, topics):
+def configure_destinations(client, origin_chat, topics,
+                           preset_destination=None, preset_mode=None, assume_yes=False):
     """Define o destino dos topicos selecionados e retorna o modo usado.
 
     - 1 topico: fluxo antigo (criar canal novo ou usar existente).
@@ -183,22 +185,60 @@ def configure_destinations(client, origin_chat, topics):
     if not active:
         return "separate"
 
+    preset_dest_lower = str(preset_destination).strip().lower() if preset_destination is not None else None
+    destination_is_new = preset_dest_lower in (None, "new", "novo", "auto")
+
     if len(active) == 1:
         entry = active[0]
-        dest, name, desc, _ = get_destination_option(client, origin_chat, entry.get("id"), None)
+        if preset_destination is not None:
+            if destination_is_new:
+                dest, name, desc = create_destination_channel(client, origin_chat, entry.get("id"))
+                print(f"Canal de destino: {name} ({dest})")
+            else:
+                dest_id = normalize_chat_id(preset_destination)
+                client.get_input_entity(dest_id)
+                full = client(GetFullChannelRequest(dest_id))
+                name = full.chats[0].title
+                dest, desc = dest_id, "Canal existente"
+                print(f"Usando canal existente: {name}")
+            entry["destination_chat"] = dest
+            entry["channel_name"] = name
+            entry["channel_description"] = desc
+            return "separate"
+        dest, name, desc, _ = get_destination_option(
+            client, origin_chat, entry.get("id"), None, assume_yes=assume_yes
+        )
         entry["destination_chat"] = dest
         entry["channel_name"] = name
         entry["channel_description"] = desc
         return "separate"
 
-    color_print("\n=== CONFIGURAÇÃO DO DESTINO ===", Colors.CYAN)
-    print(f"Você selecionou {len(active)} tópicos. Como deseja organizar o destino?")
-    print("1 - Criar um supergrupo (fórum) com os tópicos dentro (recomendado)")
-    print("2 - Criar um canal separado para cada tópico")
-    print("3 - Configurar manualmente cada tópico")
-    choice = ask_option("Escolha (1-3)", ["1", "2", "3"], default="1")
+    if preset_mode:
+        mode = str(preset_mode).strip().lower()
+        mode_map = {
+            "forum": "1", "supergrupo": "1", "supergroup": "1", "1": "1",
+            "channels": "2", "separate": "2", "canais": "2", "2": "2",
+            "manual": "3", "3": "3",
+        }
+        if mode not in mode_map:
+            print(f"[ERRO] Modo de destino inválido: {preset_mode}")
+            raise SystemExit(1)
+        choice = mode_map[mode]
+    elif assume_yes:
+        choice = "1"
+    else:
+        color_print("\n=== CONFIGURAÇÃO DO DESTINO ===", Colors.CYAN)
+        print(f"Você selecionou {len(active)} tópicos. Como deseja organizar o destino?")
+        print("1 - Criar um supergrupo (fórum) com os tópicos dentro (recomendado)")
+        print("2 - Criar um canal separado para cada tópico")
+        print("3 - Configurar manualmente cada tópico")
+        choice = ask_option("Escolha (1-3)", ["1", "2", "3"], default="1")
 
     if choice == "1":
+        if not destination_is_new:
+            print("\n[ERRO] --destination existente não é suportado com vários tópicos.")
+            print("Use --destination new ou --mode channels para canais separados.")
+            raise SystemExit(1)
         from lamensync_core.forum_destination import create_destination_supergroup
 
         dest_id, name, desc = create_destination_supergroup(client, origin_chat)
@@ -212,10 +252,16 @@ def configure_destinations(client, origin_chat, topics):
         return "forum"
 
     if choice == "2":
+        if not destination_is_new:
+            print("\n[ERRO] --destination existente não é suportado com vários tópicos.")
+            print("Use --destination new ou --mode forum para supergrupo.")
+            raise SystemExit(1)
         print("Os canais serão criados automaticamente, um por tópico, "
               "imediatamente antes de clonar cada tópico.")
         return "separate"
 
+    if assume_yes:
+        print("Configuração manual por tópico solicitada; informe cada tópico abaixo.")
     for idx, entry in enumerate(topics, start=1):
         if entry.get("skipped"):
             continue
@@ -257,9 +303,16 @@ def configure_destinations(client, origin_chat, topics):
     return "separate"
 
 
-def get_destination_option(client, origin_chat, topic_id, state=None, auto_resume=False):
+def get_destination_option(client, origin_chat, topic_id, state=None, auto_resume=False,
+                           assume_yes=False):
     """Obtém a opção de canal de destino (novo, existente ou retomar)"""
     from lamensync_core.content_handler import create_destination_channel
+
+    if not state and assume_yes:
+        destination_chat, channel_name, channel_description = create_destination_channel(
+            client, origin_chat, topic_id
+        )
+        return destination_chat, channel_name, channel_description, False
 
     if state:
         if auto_resume:
