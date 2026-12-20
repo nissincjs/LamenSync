@@ -97,7 +97,7 @@ from lamensync_core.text_utils import (
     utf16_len, split_text_entities, split_media_caption,
     MEDIA_CAPTION_LIMIT, TEXT_LIMIT,
 )
-from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
+from lamensync_core.updater import get_update_info, auto_update, restart_script, get_current_version
 
 
 def _clean_terminal():
@@ -774,18 +774,54 @@ def main():
         print("  Instale com: sudo apt install ffmpeg\n")
 
     # --- Verificação de atualizações ---
-    print(f"Verificando atualizações...")
-    if check_for_updates():
-        current = get_current_version()
-        print(f"Nova versão disponível! Atualizando...")
-        if auto_update():
-            restart_script()
-            return
-        else:
-            print("Não foi possível atualizar automaticamente.")
-            print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
+    print("Verificando atualizações...")
+    auto_resume_env = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
+    if auto_resume_env or not sys.stdin.isatty():
+        print("Verificação interativa de atualização ignorada (modo automático).\n")
     else:
-        print(f"Você está na versão mais recente.\n")
+        info = get_update_info()
+        if info is None:
+            print("Não foi possível verificar atualizações. Continuando com a versão atual.\n")
+        elif info.get("available"):
+            print("Nova versão disponível no GitHub!")
+            local_line = f"  Versão atual: {info.get('local_version') or get_current_version()}"
+            if info.get("local_commit"):
+                local_line += f" ({info['local_commit']})"
+            print(local_line)
+            remote_line = f"  Nova versão:  {info.get('remote_version') or 'disponível'}"
+            if info.get("remote_commit"):
+                remote_line += f" ({info['remote_commit']})"
+            print(remote_line)
+            if info.get("summary"):
+                print(f"  Novidade: {info['summary']}")
+
+            do_update = False
+            while True:
+                try:
+                    answer = input("Deseja atualizar agora? (s/n) [s]: ").strip().lower()
+                except EOFError:
+                    answer = "n"
+                    print()
+                if answer in ("", "s", "sim", "y", "yes"):
+                    do_update = True
+                    break
+                if answer in ("n", "nao", "não", "no"):
+                    do_update = False
+                    break
+                print("Responda s ou n.")
+
+            if do_update:
+                print("Atualizando...")
+                if auto_update():
+                    restart_script()
+                    return
+                else:
+                    print("Não foi possível atualizar automaticamente.")
+                    print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
+            else:
+                print("Continuando com a versão atual.\n")
+        else:
+            print("Você está na versão mais recente.\n")
 
     print_info()
 
