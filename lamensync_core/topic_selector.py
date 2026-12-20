@@ -10,13 +10,55 @@ from lamensync_core.ui_helpers import Colors, color_supported
 
 
 def is_forum_chat(client, chat_id):
-    """Retorna True/False se o chat e um forum, ou None se nao foi possivel saber."""
+    """Retorna True/False se o chat e um forum, ou None se nao foi possivel saber.
+
+    No Telethon a flag `forum` fica no objeto Channel (full.chats[0] / entidade),
+    nao no ChannelFull. Como reforco, tambem testamos a API de topicos do forum.
+    """
+    full_obtained = False
+    chat = None
+
     try:
         full = client(GetFullChannelRequest(chat_id))
-        return bool(getattr(full.full_chat, "forum", False))
+        chat = full.chats[0] if getattr(full, "chats", None) else None
+        full_obtained = chat is not None
+        if chat is not None and getattr(chat, "forum", False):
+            return True
     except Exception as e:
-        logging.error(f"Erro ao verificar se o chat e forum: {e}")
-        return None
+        logging.error(f"Erro ao obter dados completos do chat: {e}")
+
+    if chat is None:
+        try:
+            entity = client.get_entity(chat_id)
+            if getattr(entity, "forum", False):
+                return True
+            if not getattr(entity, "megagroup", False) and not getattr(entity, "broadcast", False):
+                return False
+        except Exception as e:
+            logging.error(f"Erro ao obter entidade do chat: {e}")
+
+    # Grupo basico nao tem topicos; nao vale a pena consultar a API.
+    if chat is not None and not getattr(chat, "megagroup", False) and not getattr(chat, "broadcast", False):
+        return False
+
+    # Fallback: GetForumTopicsRequest so funciona em foruns.
+    try:
+        channel = client.get_input_entity(chat_id)
+    except Exception:
+        channel = chat_id
+    try:
+        client(GetForumTopicsRequest(
+            channel=channel,
+            offset_date=None,
+            offset_id=0,
+            offset_topic=0,
+            limit=1,
+            q=None,
+        ))
+        return True
+    except Exception as e:
+        logging.error(f"Chat {chat_id} nao respondeu como forum: {e}")
+        return False if full_obtained else None
 
 
 def list_forum_topics(client, chat_id):
