@@ -55,6 +55,12 @@ def truncate_text(text, width, ellipsis="…"):
     return "".join(out) + ellipsis
 
 
+def pad_text(text, width):
+    text = truncate_text(text, width, ellipsis="")
+    missing = width - display_width(text)
+    return text + (" " * max(0, missing))
+
+
 def wrap_text(text, width):
     text = strip_ansi(text or "")
     if width <= 1:
@@ -184,8 +190,9 @@ class Renderer:
         self.transfer_line = None
         self.render()
 
-    def _sep(self, ch="─"):
-        width, _ = self.t.get_size()
+    def _sep(self, ch="─", width=None):
+        if width is None:
+            width, _ = self.t.get_size()
         if not self.t.unicode:
             ch = "-"
         return ch * width
@@ -195,6 +202,29 @@ class Renderer:
             return "╭", "╮", "╰", "╯", "│", "─"
         return "+", "+", "+", "+", "|", "-"
 
+    def _box_top(self, title, width):
+        tl, tr, bl, br, v, h = self._box_chars()
+        title = (title or "").strip()
+        if title:
+            label = f" {title} "
+            max_label = max(0, width - 5)
+            if display_width(label) > max_label:
+                label = f" {truncate_text(title, max_label - 1)} "
+        else:
+            label = ""
+        # largura = 1(tl) + 1(h) + label + fill + 1(tr)
+        fill = max(0, width - 3 - display_width(label))
+        return f"{tl}{h}{label}{h * fill}{tr}"
+
+    def _box_line(self, content, width):
+        tl, tr, bl, br, v, h = self._box_chars()
+        inner = max(1, width - 4)
+        return f"{v} {pad_text(content, inner)} {v}"
+
+    def _box_bottom(self, width):
+        tl, tr, bl, br, v, h = self._box_chars()
+        return f"{bl}{h * max(0, width - 2)}{br}"
+
     def _render_menu_lines(self, width, max_rows):
         if not self.menu:
             return []
@@ -202,10 +232,10 @@ class Renderer:
         title = self.menu["title"]
         items = self.menu["items"]
         cursor = self.menu["cursor"]
-        inner = max(10, width - 4)
+        inner = max(1, width - 4)
+        body_width = max(1, inner - 2)
 
         total = len(items)
-        # Quantas linhas sobram para itens (titulo ocupa 2 linhas: borda + titulo)
         visible = max(1, min(total, max_rows - 2))
         if cursor < 0:
             cursor = 0
@@ -216,8 +246,7 @@ class Renderer:
             start = cursor - visible + 1
         end = min(total, start + visible)
 
-        lines = []
-        lines.append(self.colorize(truncate_text(f"{tl}{h} {title} ", width), "cyan"))
+        lines = [self.colorize(self._box_top(title, width), "cyan")]
         for idx in range(start, end):
             item = items[idx]
             selected = idx == cursor
@@ -228,30 +257,29 @@ class Renderer:
             else:
                 box = "[x]" if checked else "[ ]"
                 body = f" {box} {text}"
-            body = truncate_text(body, inner)
+            body = truncate_text(body, body_width)
             pointer = "❯" if self.t.unicode else ">"
             if not selected:
                 pointer = " "
-            line_body = f"{pointer} {body}"
+            content = pad_text(f"{pointer} {body}", inner)
             if selected:
                 if self.t.color:
-                    line_body = f"\033[7m{line_body.ljust(inner)}\033[0m"
+                    content = f"\033[7m{content}\033[0m"
                 else:
-                    line_body = f"> {body}"
+                    content = ">" + content[1:]
             elif self.t.color and checked is True:
-                line_body = self.colorize(line_body, "green")
-            lines.append(f"{v} {line_body} {v}")
+                content = self.colorize(content, "green")
+            lines.append(f"{v} {content} {v}")
         if total > visible:
-            lines.append(self.colorize(f"{v} ... {start + 1}-{end} de {total} {v}", "dim"))
-
-        # linhas de rolagem ja contabilizadas: reconstruir com limite max_rows
+            scroll_txt = f"... {start + 1}-{end} de {total}"
+            lines.append(self.colorize(f"{v} {pad_text(scroll_txt, inner)} {v}", "dim"))
         return lines[:max_rows]
 
     def _render_prompt_lines(self, width):
         if not self.prompt:
             return []
         tl, tr, bl, br, v, h = self._box_chars()
-        inner = max(10, width - 4)
+        inner = max(1, width - 4)
         label = self.prompt["label"]
         text = self.prompt["text"]
         if self.prompt.get("mask"):
@@ -259,18 +287,17 @@ class Renderer:
         else:
             shown = text
         cursor = "█" if self.t.unicode else "_"
-        available = inner - 2
-        full = f"{shown}{cursor}"
-        if display_width(full) > available:
-            # mostra o final (rolagem horizontal)
+        full = f" {shown}{cursor}"
+        if display_width(full) > inner:
+            # mostra o final (rolagem horizontal) mantendo o cursor visivel
             cut = full
-            while display_width(cut) > available and cut:
+            while display_width(cut) > inner and cut:
                 cut = cut[1:]
             full = cut
         lines = [
-            self.colorize(truncate_text(f"{tl}{h} {label} ", width), "cyan"),
-            f"{v} {full.ljust(available)} {v}",
-            f"{bl}{h * max(0, width - 2)}{br}",
+            self.colorize(self._box_top(label, width), "cyan"),
+            self._box_line(full, width),
+            self._box_bottom(width),
         ]
         hint = self.prompt.get("hint")
         if hint:
@@ -278,9 +305,11 @@ class Renderer:
         return lines
 
     def _render_frame(self):
-        width, height = self.t.get_size()
-        if width < 30 or height < 8:
-            return self._render_minimal(width, height)
+        raw_width, height = self.t.get_size()
+        if raw_width < 31 or height < 8:
+            return self._render_minimal(raw_width, height)
+        # Deixa 1 coluna de folga para nao dar auto-wrap na ultima coluna
+        width = max(20, raw_width - 1)
 
         verbose = self.t.unicode
         tl, tr, bl, br, v, h = self._box_chars()
@@ -292,7 +321,7 @@ class Renderer:
         gap = max(1, width - 1 - display_width(title) - display_width(right))
         header_plain = f" {title}{' ' * gap}{right}"
         header = self.colorize(truncate_text(header_plain, width), "cyan")
-        sep = self.colorize(self._sep("─" if verbose else "-"), "dim")
+        sep = self.colorize(self._sep("─" if verbose else "-", width), "dim")
         footer_plain = self.footer_text or "Enter confirmar • ↑↓ escolher • Esc voltar • Ctrl+C sair"
         if not self.t.unicode:
             footer_plain = footer_plain.replace("•", "|").replace("↑↓", "Up/Down")
