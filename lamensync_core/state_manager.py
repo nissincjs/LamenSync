@@ -16,7 +16,9 @@ def make_topic_entry(topic):
     return {
         "id": tid,
         "title": title,
+        "closed": bool(topic.get("closed", False)),
         "destination_chat": None,
+        "destination_topic_id": None,
         "channel_name": None,
         "channel_description": None,
         "last_id": 0,
@@ -67,6 +69,7 @@ def normalize_state(state):
             entry.setdefault(key, value)
 
     state.setdefault("current_topic_index", 0)
+    state.setdefault("destination_mode", "separate")
     if state["current_topic_index"] is None or state["current_topic_index"] >= len(state["topics"]):
         state["current_topic_index"] = 0
     return state
@@ -137,6 +140,8 @@ def display_resume_state(state):
     content_types = state.get('content_types')
     if content_types:
         print(f"Tipos de conteúdo: {', '.join(content_types)}")
+    if state.get('destination_mode') == 'forum':
+        print("Destino: supergrupo com tópicos (fórum)")
     topics = state.get('topics') or []
     print(f"Tópicos ({len(topics)}):")
     for i, entry in enumerate(topics, start=1):
@@ -155,6 +160,8 @@ def display_resume_state(state):
         if entry.get('destination_chat'):
             print(f"     Canal: {entry.get('channel_name') or 'Desconhecido'} "
                   f"(ID {entry['destination_chat']})")
+        if entry.get('destination_topic_id') is not None:
+            print(f"     Tópico no destino: ID {entry['destination_topic_id']}")
         print(f"     Processado: {entry.get('scanned', 0)} | "
               f"Clonadas: {entry.get('cloned', 0)} | "
               f"Ignoradas: {entry.get('ignored', 0)} | "
@@ -164,15 +171,16 @@ def display_resume_state(state):
 
 
 def configure_destinations(client, origin_chat, topics):
-    """Define o canal de destino de cada topico selecionado.
+    """Define o destino dos topicos selecionados e retorna o modo usado.
 
-    - 1 topico: fluxo antigo (criar novo ou usar existente).
-    - Varios topicos: criar automaticamente um canal por topico (sob demanda)
-      ou configurar manualmente cada um.
+    - 1 topico: fluxo antigo (criar canal novo ou usar existente).
+    - Varios topicos: supergrupo (forum) com os topicos dentro (padrao),
+      um canal separado por topico, ou configuracao manual.
+    Retorna 'forum' ou 'separate'.
     """
     active = [t for t in topics if not t.get("skipped")]
     if not active:
-        return
+        return "separate"
 
     if len(active) == 1:
         entry = active[0]
@@ -180,21 +188,35 @@ def configure_destinations(client, origin_chat, topics):
         entry["destination_chat"] = dest
         entry["channel_name"] = name
         entry["channel_description"] = desc
-        return
+        return "separate"
 
-    color_print("\n=== CONFIGURAÇÃO DOS CANAIS DE DESTINO ===", Colors.CYAN)
-    print(f"Você selecionou {len(active)} tópicos. Cada tópico será clonado em seu próprio canal.")
-    print("1 - Criar automaticamente um canal novo para cada tópico (recomendado)")
-    print("2 - Configurar o canal de cada tópico manualmente")
-    choice = input("Escolha (1-2, default=1): ").strip() or "1"
-    while choice not in ("1", "2"):
+    color_print("\n=== CONFIGURAÇÃO DO DESTINO ===", Colors.CYAN)
+    print(f"Você selecionou {len(active)} tópicos. Como deseja organizar o destino?")
+    print("1 - Criar um supergrupo (fórum) com os tópicos dentro (recomendado)")
+    print("2 - Criar um canal separado para cada tópico")
+    print("3 - Configurar manualmente cada tópico")
+    choice = input("Escolha (1-3, default=1): ").strip() or "1"
+    while choice not in ("1", "2", "3"):
         print("Opção inválida.")
-        choice = input("Escolha (1-2, default=1): ").strip() or "1"
+        choice = input("Escolha (1-3, default=1): ").strip() or "1"
 
     if choice == "1":
+        from lamensync_core.forum_destination import create_destination_supergroup
+
+        dest_id, name, desc = create_destination_supergroup(client, origin_chat)
+        for entry in topics:
+            entry["destination_chat"] = dest_id
+            entry["channel_name"] = name
+            entry["channel_description"] = desc
+            entry["destination_topic_id"] = None
+        print("Os tópicos serão criados dentro do supergrupo, um por vez, "
+              "imediatamente antes de clonar cada um.")
+        return "forum"
+
+    if choice == "2":
         print("Os canais serão criados automaticamente, um por tópico, "
               "imediatamente antes de clonar cada tópico.")
-        return
+        return "separate"
 
     for idx, entry in enumerate(topics, start=1):
         if entry.get("skipped"):
@@ -223,6 +245,7 @@ def configure_destinations(client, origin_chat, topics):
                     full = client(GetFullChannelRequest(dest_id))
                     name = full.chats[0].title
                     entry["destination_chat"] = dest_id
+                    entry["destination_topic_id"] = None
                     entry["channel_name"] = name
                     entry["channel_description"] = "Canal existente"
                     print(f"  Usando canal existente: {name}")
@@ -231,6 +254,7 @@ def configure_destinations(client, origin_chat, topics):
                     print(f"  Erro ao acessar canal de destino: {e}. Tente novamente.")
                     continue
             print("  Opção inválida.")
+    return "separate"
 
 
 def get_destination_option(client, origin_chat, topic_id, state=None, auto_resume=False):

@@ -36,7 +36,7 @@ def get_messages_safely(client, origin_chat, topic_id, last_id, limit):
                 print("Conexão perdida! Tentando reconectar...")
                 if not safe_reconnect(client):
                     print("Falha ao reconectar. Encerrando.")
-                    return []
+                    return None
 
             batch = list(client.iter_messages(origin_chat, **kwargs))
             return batch
@@ -47,9 +47,9 @@ def get_messages_safely(client, origin_chat, topic_id, last_id, limit):
                 time.sleep(2 ** attempt)  # Backoff exponencial
             else:
                 print("Falha ao obter mensagens após várias tentativas.")
-                return []
+                return None
 
-    return []
+    return None
 
 
 def send_with_retries(send_callable, max_tries=3):

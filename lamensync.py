@@ -84,6 +84,7 @@ from lamensync_core.state_manager import (
     make_topic_entry, normalize_state, configure_destinations
 )
 from lamensync_core.content_handler import get_chat_input, select_content_type, create_destination_channel
+from lamensync_core.forum_destination import create_destination_topic
 from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
 from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail, send_media_robust
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
@@ -138,6 +139,43 @@ def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True
     return dest_id
 
 
+def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
+    """Garante que o topico exista dentro do supergrupo de destino (modo forum)."""
+    source_tid = topic_entry.get('id')
+    if source_tid is None or source_tid == 1:
+        # Topico Geral ja existe em todo forum; envio sem reply_to cai nele.
+        return True
+    if topic_entry.get('destination_topic_id') is not None:
+        return True
+
+    title = topic_entry.get('title') or f"Tópico {source_tid}"
+    print(f"Criando tópico '{title}' no supergrupo de destino...")
+    dest_topic_id = create_destination_topic(
+        client, dest_chat, title,
+        closed=bool(topic_entry.get('closed', False)),
+        fail_soft=True,
+    )
+    if not dest_topic_id:
+        if interactive:
+            try:
+                resp = input(f"Não foi possível criar o tópico '{title}'. "
+                             "Pular este tópico e continuar? (s/n): ").strip().lower()
+            except EOFError:
+                resp = 's'
+            if resp in ('s', 'sim', 'y', 'yes'):
+                topic_entry['skipped'] = True
+                topic_entry['done'] = True
+                return False
+            raise SystemExit(1)
+        print(f"[AVISO] Falha ao criar o tópico '{title}'. Pulando tópico.")
+        topic_entry['skipped'] = True
+        topic_entry['done'] = True
+        return False
+
+    topic_entry['destination_topic_id'] = dest_topic_id
+    return True
+
+
 def _get_destination_entity(client, destination_chat):
     for _ in range(5):
         try:
@@ -158,6 +196,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
     cloned = topic_entry.get('cloned', 0)
     ignored = topic_entry.get('ignored', 0)
     errors = topic_entry.get('errors', 0)
+    destination_topic_id = topic_entry.get('destination_topic_id')
 
     menu, menu_id = get_menu_from_channel(client, origin_chat, topic_id)
 
@@ -182,10 +221,10 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
     batch_fail_count = 0
     while True:
         batch = get_messages_safely(client, origin_chat, topic_id, last_id, BATCH_SIZE)
-        if not batch:
+        if batch is None:
             batch_fail_count += 1
             wait = min(batch_fail_count * 10, 120)
-            logging.warning(f"Batch vazio (tentativa {batch_fail_count}). Aguardando {wait}s...")
+            logging.warning(f"Falha ao obter mensagens (tentativa {batch_fail_count}). Aguardando {wait}s...")
             print(f"\n[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...")
             time.sleep(wait)
             ok, new_entity = ensure_connected(client, destination_chat)
@@ -193,6 +232,9 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                 destination_entity = new_entity
                 batch_fail_count = 0
             continue
+        if not batch:
+            # Fim das mensagens do tópico
+            break
         batch_fail_count = 0
 
         if scanned > 0 and should_download:
@@ -234,6 +276,8 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                                 kwargs["thumb"] = extra_kwargs["thumb"]
                             if extra_kwargs.get("attributes"):
                                 kwargs["attributes"] = extra_kwargs["attributes"]
+                            if destination_topic_id is not None:
+                                kwargs["reply_to"] = destination_topic_id
                             return client.send_file(destination_entity, media_attr, **kwargs)
                         return fn
 
@@ -248,6 +292,8 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                                 kwargs["thumb"] = extra_kwargs["thumb"]
                             if extra_kwargs.get("attributes"):
                                 kwargs["attributes"] = extra_kwargs["attributes"]
+                            if destination_topic_id is not None:
+                                kwargs["reply_to"] = destination_topic_id
                             return client.send_file(destination_entity, filepath, **kwargs)
                         return fn
 
@@ -329,12 +375,16 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         media_attempted = True
 
                         def _sticker_forward():
-                            return client.send_file(destination_entity, message.sticker,
-                                                    progress_callback=_cb("Sending"))
+                            kwargs = dict(progress_callback=_cb("Sending"))
+                            if destination_topic_id is not None:
+                                kwargs["reply_to"] = destination_topic_id
+                            return client.send_file(destination_entity, message.sticker, **kwargs)
 
                         def _sticker_upload(filepath):
-                            return client.send_file(destination_entity, filepath,
-                                                    progress_callback=_cb("Upload"))
+                            kwargs = dict(progress_callback=_cb("Upload"))
+                            if destination_topic_id is not None:
+                                kwargs["reply_to"] = destination_topic_id
+                            return client.send_file(destination_entity, filepath, **kwargs)
                         sent, err, destination_entity = send_media_robust(
                             client, destination_entity, origin_chat, message,
                             "", [], should_download,
@@ -363,10 +413,12 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                     if not sent and "text" in content_types and caption and not media_attempted:
                         message_type = "text"
                         def _send_text():
+                            kwargs = {}
                             if entities:
-                                return client.send_message(destination_entity, caption, formatting_entities=entities)
-                            else:
-                                return client.send_message(destination_entity, caption)
+                                kwargs["formatting_entities"] = entities
+                            if destination_topic_id is not None:
+                                kwargs["reply_to"] = destination_topic_id
+                            return client.send_message(destination_entity, caption, **kwargs)
                         try:
                             send_with_retries(_send_text)
                             sent = True
@@ -449,7 +501,10 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
     if menu and not topic_entry.get('menu_found'):
         try:
-            client.send_message(destination_entity, menu)
+            if destination_topic_id is not None:
+                client.send_message(destination_entity, menu, reply_to=destination_topic_id)
+            else:
+                client.send_message(destination_entity, menu)
             print("Menu adicionado ao final do canal clonado.")
         except Exception as e:
             logging.error(f"Erro ao enviar menu: {e}")
@@ -572,7 +627,7 @@ def main():
             else:
                 topics_state = [make_topic_entry({"id": None, "title": None})]
 
-            configure_destinations(client, origin_chat, topics_state)
+            destination_mode = configure_destinations(client, origin_chat, topics_state)
             if all(t.get("skipped") for t in topics_state):
                 print("Nenhum tópico selecionado para clonar. Operação cancelada.")
                 return
@@ -593,6 +648,7 @@ def main():
                 'origin_chat': origin_chat,
                 'topics': topics_state,
                 'current_topic_index': 0,
+                'destination_mode': destination_mode,
                 'content_types': content_types,
                 'last_run': datetime.now().isoformat(),
             }
@@ -623,6 +679,16 @@ def main():
                 state['last_run'] = datetime.now().isoformat()
                 save_resume_state(state)
                 continue
+
+            if state.get('destination_mode') == 'forum':
+                if not _ensure_destination_topic(
+                    client, destination_chat, topic_entry, interactive=not auto_resume
+                ):
+                    state['last_run'] = datetime.now().isoformat()
+                    save_resume_state(state)
+                    continue
+                state['last_run'] = datetime.now().isoformat()
+                save_resume_state(state)
 
             destination_entity = _get_destination_entity(client, destination_chat)
             if destination_entity is None:
