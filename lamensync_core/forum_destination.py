@@ -4,10 +4,12 @@ import logging
 from telethon.errors.rpcerrorlist import FloodWaitError
 from telethon.tl.functions.channels import (
     CreateChannelRequest,
-    CreateForumTopicRequest,
-    EditForumTopicRequest,
     GetFullChannelRequest,
     ToggleForumRequest,
+)
+from telethon.tl.functions.messages import (
+    CreateForumTopicRequest,
+    EditForumTopicRequest,
 )
 
 from lamensync_core.topic_selector import list_forum_topics
@@ -52,7 +54,7 @@ def create_destination_supergroup(client, origin_chat_id, fail_soft=False):
         if getattr(chat, "forum", None) is not True:
             try:
                 channel = client.get_input_entity(dest_id)
-                client(ToggleForumRequest(channel=channel, enabled=True))
+                client(ToggleForumRequest(channel=channel, enabled=True, tabs=False, sidebar=False))
             except Exception as e:
                 # Se ja estiver ativado, o Telegram pode reclamar; validamos abaixo.
                 logging.warning(f"ToggleForumRequest retornou erro (verificando estado): {e}")
@@ -125,7 +127,7 @@ def create_destination_topic(client, dest_chat, title, closed=False, fail_soft=F
         result = None
         for attempt in range(1, 4):
             try:
-                result = client(CreateForumTopicRequest(channel=channel, title=safe_title))
+                result = client(CreateForumTopicRequest(peer=channel, title=safe_title))
                 break
             except FloodWaitError as e:
                 if attempt >= 3:
@@ -140,7 +142,7 @@ def create_destination_topic(client, dest_chat, title, closed=False, fail_soft=F
 
         if closed:
             try:
-                client(EditForumTopicRequest(channel=channel, topic_id=topic_id, closed=True))
+                client(EditForumTopicRequest(peer=channel, topic_id=topic_id, closed=True))
             except Exception as e:
                 logging.warning(f"Não foi possível marcar o tópico {topic_id} como fechado: {e}")
 

@@ -9,6 +9,71 @@ from lamensync_core.config import TEMP_DIR
 from lamensync_core.client_manager import safe_reconnect, ensure_connected
 
 
+class PermanentMediaError(RuntimeError):
+    """Erro permanente ao lidar com uma midia (nao adianta tentar de novo)."""
+
+    def __init__(self, message_id, reason):
+        self.message_id = message_id
+        self.reason = reason
+        super().__init__(f"msg {message_id}: {reason}")
+
+
+PERMANENT_MEDIA_ERROR_MARKERS = (
+    "provided media object is invalid",
+    "media object is invalid",
+    "cannot cast messagemediaunsupported",
+    "cannot cast",  # ex.: Cannot cast MessageMediaUnsupported to InputFileLocation
+    "messagemediaunsupported",
+    "message_media_unsupported",
+    "media_invalid",
+    "media_empty",
+    "such as games as users",
+    "unsupported media",
+    "to any kind of inputfilelocation",
+)
+
+# Tipos de midia que nao possuem arquivo baixavel/reenviavel pelo fluxo normal.
+UNSUPPORTED_MEDIA_TYPES = {
+    "MessageMediaUnsupported",
+    "MessageMediaEmpty",
+    "MessageMediaGame",
+    "MessageMediaStory",
+    "MessageMediaPaidMedia",
+    "MessageMediaGiveaway",
+    "MessageMediaGiveawayResults",
+    "MessageMediaPoll",
+    "MessageMediaDice",
+    "MessageMediaGeo",
+    "MessageMediaGeoLive",
+    "MessageMediaVenue",
+    "MessageMediaContact",
+    "MessageMediaInvoice",
+    "MessageMediaToDo",
+}
+
+
+def is_permanent_media_error(error_str):
+    text = (error_str or "").lower()
+    return any(marker in text for marker in PERMANENT_MEDIA_ERROR_MARKERS)
+
+
+def get_media_type_name(message):
+    media = getattr(message, "media", None)
+    return type(media).__name__ if media is not None else ""
+
+
+def is_webpage_media(message):
+    return get_media_type_name(message) == "MessageMediaWebPage"
+
+
+def get_unsupported_media_reason(message):
+    """Retorna o nome do tipo se a midia nao for clonavel pelo fluxo direto, senao None."""
+    name = get_media_type_name(message)
+    if name in UNSUPPORTED_MEDIA_TYPES:
+        return name
+    return None
+
+
 def clean_temp_dir():
     """Limpa o diretório temporário de forma segura"""
     try:
@@ -269,9 +334,13 @@ def download_media_resumable(client, message_id, media_attr, progress_callback=N
 
         logging.info(f"Download resumível concluído: {filepath}")
         return filepath
+    except PermanentMediaError:
+        raise
     except Exception as e:
         # Arquivo parcial permanece em disco para resume futuro
         logging.error(f"Download resumível falhou (msg {message_id}): {e}")
+        if is_permanent_media_error(str(e)):
+            raise PermanentMediaError(message_id, str(e)) from e
         return None
 
 
@@ -355,6 +424,9 @@ def send_media_robust(client, destination_entity, origin_chat, message,
                 send_forward_fn()
                 return True, 0, destination_entity
 
+        except PermanentMediaError:
+            raise
+
         except FloodWaitError as e:
             logging.warning(f"FloodWait {e.seconds}s na tentativa {attempt}/{max_attempts}")
             time.sleep(e.seconds)
@@ -366,6 +438,10 @@ def send_media_robust(client, destination_entity, origin_chat, message,
             last_error_str = str(e).lower()
             logging.error(f"Falha ao enviar midia msg {message.id} "
                           f"(tentativa {attempt}/{max_attempts}): {e}")
+
+            if is_permanent_media_error(last_error_str):
+                logging.warning(f"Erro permanente de midia na msg {message.id}: {e}")
+                raise PermanentMediaError(message.id, last_error_str) from e
 
             if "file reference" in last_error_str or "expired" in last_error_str:
                 fresh_msg = refetch_message(client, origin_chat, message.id,

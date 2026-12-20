@@ -4,7 +4,8 @@ import shutil
 import select
 import logging
 
-from telethon.tl.functions.channels import GetForumTopicsRequest, GetFullChannelRequest
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.messages import GetForumTopicsRequest
 
 from lamensync_core.ui_helpers import Colors, color_supported
 
@@ -48,7 +49,7 @@ def is_forum_chat(client, chat_id):
         channel = chat_id
     try:
         client(GetForumTopicsRequest(
-            channel=channel,
+            peer=channel,
             offset_date=None,
             offset_id=0,
             offset_topic=0,
@@ -77,7 +78,7 @@ def list_forum_topics(client, chat_id):
     for _ in range(50):
         try:
             result = client(GetForumTopicsRequest(
-                channel=channel,
+                peer=channel,
                 offset_date=offset_date,
                 offset_id=offset_id,
                 offset_topic=offset_topic,

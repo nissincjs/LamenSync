@@ -86,7 +86,13 @@ from lamensync_core.state_manager import (
 from lamensync_core.content_handler import get_chat_input, select_content_type, create_destination_channel
 from lamensync_core.forum_destination import create_destination_topic
 from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
-from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail, send_media_robust
+from lamensync_core.cloner import (
+    clean_temp_dir, get_messages_safely, send_with_retries,
+    download_media_resumable, extract_telegram_thumb, generate_video_thumbnail,
+    send_media_robust, PermanentMediaError, get_unsupported_media_reason,
+    is_webpage_media,
+)
+from lamensync_core.media_fallback import try_public_web_download
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
 
 
@@ -176,6 +182,25 @@ def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
     return True
 
 
+def _send_via_public_fallback(client, origin_chat, message_id, destination_entity,
+                              caption, entities, destination_topic_id):
+    """Tenta baixar a mídia pelo preview web público do Telegram e enviá-la."""
+    filepath = try_public_web_download(client, origin_chat, message_id)
+    if not filepath:
+        return False
+    kwargs = dict(caption=caption or "")
+    if entities:
+        kwargs["formatting_entities"] = entities
+    if destination_topic_id is not None:
+        kwargs["reply_to"] = destination_topic_id
+    try:
+        send_with_retries(lambda: client.send_file(destination_entity, filepath, **kwargs))
+        return True
+    except Exception as e:
+        logging.error(f"Falha ao enviar mídia obtida pelo fallback web (msg {message_id}): {e}")
+        return False
+
+
 def _get_destination_entity(client, destination_chat):
     for _ in range(5):
         try:
@@ -247,13 +272,13 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                 will_clone = not isinstance(message, MessageService)
                 message_start_time = time.time()
                 message_type = "unknown"
+                caption = ""
+                entities = None
 
                 if will_clone:
                     scanned += 1
                     msg_ctx = f"Msg {scanned}/{total_to_scan}"
                     _cb = lambda action: create_progress_callback(action, msg_ctx)
-                    caption = ""
-                    entities = None
                     if getattr(message, "caption", None):
                         caption = message.caption or ""
                         entities = message.caption_entities or []
@@ -264,8 +289,24 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         caption = message.text or ""
                         entities = message.entities or []
 
+                    unsupported_reason = get_unsupported_media_reason(message)
+                    webpage_media = is_webpage_media(message)
+                    skip_media = bool(unsupported_reason) or webpage_media
+
                     sent = False
                     media_attempted = None
+                    if unsupported_reason:
+                        logging.warning(f"Mídia não suportada ({unsupported_reason}) na msg {message.id}; "
+                                        f"tentando fallback público.")
+                        print(f"\n  [AVISO] Mídia não suportada ({unsupported_reason}) na msg {message.id}; "
+                              f"tentando fallback web...")
+                        if _send_via_public_fallback(
+                            client, origin_chat, message.id, destination_entity,
+                            caption, entities, destination_topic_id
+                        ):
+                            sent = True
+                            message_type = "web_fallback"
+                            logging.info(f"Msg {message.id} clonada via fallback web público.")
 
                     def _make_forward_fn(media_attr, **extra_kwargs):
                         def fn():
@@ -303,7 +344,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         return fn
 
                     # FOTO
-                    if not sent and "photo" in content_types and getattr(message, "photo", None):
+                    if not sent and not skip_media and "photo" in content_types and getattr(message, "photo", None):
                         message_type = "photo"
                         media_attempted = True
                         sent, err, destination_entity = send_media_robust(
@@ -317,7 +358,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         errors += err
 
                     # VÍDEO
-                    if not sent and "video" in content_types and getattr(message, "video", None):
+                    if not sent and not skip_media and "video" in content_types and getattr(message, "video", None):
                         message_type = "video"
                         media_attempted = True
                         doc_attrs = getattr(message.video, 'attributes', None)
@@ -342,7 +383,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         errors += err
 
                     # ÁUDIO
-                    if not sent and "audio" in content_types and getattr(message, "audio", None):
+                    if not sent and not skip_media and "audio" in content_types and getattr(message, "audio", None):
                         message_type = "audio"
                         media_attempted = True
                         sent, err, destination_entity = send_media_robust(
@@ -356,7 +397,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         errors += err
 
                     # DOCUMENTO
-                    if not sent and "document" in content_types and getattr(message, "document", None):
+                    if not sent and not skip_media and "document" in content_types and getattr(message, "document", None):
                         message_type = "document"
                         media_attempted = True
                         sent, err, destination_entity = send_media_robust(
@@ -370,7 +411,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         errors += err
 
                     # STICKER
-                    if not sent and "sticker" in content_types and getattr(message, "sticker", None):
+                    if not sent and not skip_media and "sticker" in content_types and getattr(message, "sticker", None):
                         message_type = "sticker"
                         media_attempted = True
 
@@ -396,7 +437,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         errors += err
 
                     # FALLBACK mídia genérica (apenas se nao identificamos tipo especifico)
-                    if not sent and not media_attempted and getattr(message, "media", None):
+                    if not sent and not skip_media and not media_attempted and getattr(message, "media", None):
                         message_type = "media"
                         media_attempted = True
                         sent, err, destination_entity = send_media_robust(
@@ -490,9 +531,60 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
             except RPCError as e:
                 errors += 1
                 logging.error(f"Erro RPC: {e}")
+            except PermanentMediaError as e:
+                logging.warning(f"Mídia com erro permanente na msg {getattr(message, 'id', None)} "
+                                f"({e.reason}); tentando fallback web antes de ignorar.")
+                print(f"\n  [AVISO] Mídia inválida na msg {getattr(message, 'id', None)}; "
+                      f"tentando fallback web...")
+                fallback_ok = False
+                if will_clone:
+                    fallback_ok = _send_via_public_fallback(
+                        client, origin_chat, getattr(message, 'id', 0),
+                        destination_entity, caption, entities, destination_topic_id
+                    )
+                    if fallback_ok:
+                        cloned += 1
+                        clean_temp_dir()
+                        logging.info(f"Msg {getattr(message, 'id', None)} clonada via fallback web.")
+                    else:
+                        ignored += 1
+                        logging.warning(f"Msg {getattr(message, 'id', None)} ignorada: mídia permanente inválida.")
+                last_id = getattr(message, 'id', last_id)
+                processed_since_reconnect += 1
+                estimator.add_message(message_type, time.time() - message_start_time)
+                topic_entry.update({
+                    'last_id': last_id,
+                    'scanned': scanned,
+                    'cloned': cloned,
+                    'ignored': ignored,
+                    'errors': errors,
+                })
+                state['current_topic_index'] = topic_index
+                state['last_run'] = datetime.now().isoformat()
+                save_resume_state(state)
+                render_progress(scanned, total_to_scan, cloned, ignored, errors,
+                                start_ts, status_text, estimator=estimator)
+                last_render = time.time()
+
+            except RPCError as e:
+                errors += 1
+                logging.error(f"Erro RPC: {e}")
             except Exception as e:
                 errors += 1
                 logging.error(f"Erro ao processar mensagem {getattr(message, 'id', None)}: {e}")
+                if getattr(message, 'id', None) is not None:
+                    last_id = message.id
+                    processed_since_reconnect += 1
+                    topic_entry.update({
+                        'last_id': last_id,
+                        'scanned': scanned,
+                        'cloned': cloned,
+                        'ignored': ignored,
+                        'errors': errors,
+                    })
+                    state['current_topic_index'] = topic_index
+                    state['last_run'] = datetime.now().isoformat()
+                    save_resume_state(state)
 
     render_progress(scanned, total_to_scan, cloned, ignored, errors,
                     start_ts, status_text, estimator=estimator)
