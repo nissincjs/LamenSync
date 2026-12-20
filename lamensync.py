@@ -93,6 +93,7 @@ from lamensync_core.cloner import (
     is_webpage_media,
 )
 from lamensync_core.media_fallback import try_public_web_download
+from lamensync_core.text_utils import utf16_len, split_text_entities, MEDIA_CAPTION_LIMIT, TEXT_LIMIT
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
 
 
@@ -180,6 +181,21 @@ def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
 
     topic_entry['destination_topic_id'] = dest_topic_id
     return True
+
+
+def _send_text_chunks(client, destination_entity, chunks, destination_topic_id):
+    """Envia blocos de texto em ordem, preservando entidades e o tópico de destino."""
+    for chunk_text, chunk_entities in chunks:
+        if not chunk_text:
+            continue
+        kwargs = {}
+        if chunk_entities:
+            kwargs["formatting_entities"] = chunk_entities
+        if destination_topic_id is not None:
+            kwargs["reply_to"] = destination_topic_id
+        send_with_retries(
+            lambda t=chunk_text, k=kwargs: client.send_message(destination_entity, t, **k)
+        )
 
 
 def _send_via_public_fallback(client, origin_chat, message_id, destination_entity,
@@ -289,6 +305,24 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         caption = message.text or ""
                         entities = message.entities or []
 
+                    media_caption = caption
+                    media_entities = entities
+                    extra_text_chunks = []
+                    caption_safe_limit = max(100, MEDIA_CAPTION_LIMIT - 24)
+                    if caption and utf16_len(caption) > caption_safe_limit:
+                        media_caption = ""
+                        media_entities = []
+                        extra_text_chunks = split_text_entities(
+                            caption, entities or [], TEXT_LIMIT
+                        )
+                        logging.warning(
+                            f"Legenda da msg {message.id} excede {caption_safe_limit} "
+                            f"unidades; enviando mídia sem legenda e texto em "
+                            f"{len(extra_text_chunks)} bloco(s)."
+                        )
+                        print(f"\n  [LEGENDA LONGA] Msg {message.id}: mídia será enviada sem "
+                              f"legenda e o texto em {len(extra_text_chunks)} mensagem(ns).")
+
                     unsupported_reason = get_unsupported_media_reason(message)
                     webpage_media = is_webpage_media(message)
                     skip_media = bool(unsupported_reason) or webpage_media
@@ -302,7 +336,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                               f"tentando fallback web...")
                         if _send_via_public_fallback(
                             client, origin_chat, message.id, destination_entity,
-                            caption, entities, destination_topic_id
+                            media_caption, media_entities, destination_topic_id
                         ):
                             sent = True
                             message_type = "web_fallback"
@@ -310,9 +344,9 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                     def _make_forward_fn(media_attr, **extra_kwargs):
                         def fn():
-                            kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
-                            if entities:
-                                kwargs["formatting_entities"] = entities
+                            kwargs = dict(caption=media_caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
+                            if media_entities:
+                                kwargs["formatting_entities"] = media_entities
                             if extra_kwargs.get("thumb"):
                                 kwargs["thumb"] = extra_kwargs["thumb"]
                             if extra_kwargs.get("attributes"):
@@ -324,9 +358,9 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                     def _make_upload_fn(**extra_kwargs):
                         def fn(filepath, extra=None):
-                            kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
-                            if entities:
-                                kwargs["formatting_entities"] = entities
+                            kwargs = dict(caption=media_caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
+                            if media_entities:
+                                kwargs["formatting_entities"] = media_entities
                             if extra is not None:
                                 kwargs["thumb"] = extra
                             elif extra_kwargs.get("thumb"):
@@ -442,7 +476,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         media_attempted = True
                         sent, err, destination_entity = send_media_robust(
                             client, destination_entity, origin_chat, message,
-                            caption, entities, should_download,
+                            media_caption, media_entities, should_download,
                             _make_forward_fn(message.media),
                             _make_upload_fn(),
                             _make_download_fn(message.media),
@@ -453,21 +487,31 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                     # TEXTO (apenas mensagens puramente de texto, sem midia)
                     if not sent and "text" in content_types and caption and not media_attempted:
                         message_type = "text"
-                        def _send_text():
-                            kwargs = {}
-                            if entities:
-                                kwargs["formatting_entities"] = entities
-                            if destination_topic_id is not None:
-                                kwargs["reply_to"] = destination_topic_id
-                            return client.send_message(destination_entity, caption, **kwargs)
+                        text_chunks = extra_text_chunks or split_text_entities(
+                            caption, entities or [], TEXT_LIMIT
+                        )
                         try:
-                            send_with_retries(_send_text)
+                            _send_text_chunks(
+                                client, destination_entity, text_chunks,
+                                destination_topic_id
+                            )
                             sent = True
                         except Exception as e:
                             errors += 1
                             logging.error(f"Erro enviando texto {message.id}: {e}")
 
                     if sent:
+                        if extra_text_chunks and message_type != "text":
+                            try:
+                                _send_text_chunks(
+                                    client, destination_entity, extra_text_chunks,
+                                    destination_topic_id
+                                )
+                            except Exception as e:
+                                errors += 1
+                                logging.error(
+                                    f"Erro enviando texto complementar da msg {message.id}: {e}"
+                                )
                         cloned += 1
                         clean_temp_dir()
                     else:
@@ -528,9 +572,6 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                         sys.stdout.write(f"\r\033[KAguardando {remaining}s...")
                         sys.stdout.flush()
                 sys.stdout.write("\r\033[K")
-            except RPCError as e:
-                errors += 1
-                logging.error(f"Erro RPC: {e}")
             except PermanentMediaError as e:
                 logging.warning(f"Mídia com erro permanente na msg {getattr(message, 'id', None)} "
                                 f"({e.reason}); tentando fallback web antes de ignorar.")
@@ -538,11 +579,34 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                       f"tentando fallback web...")
                 fallback_ok = False
                 if will_clone:
+                    fb_caption = media_caption
+                    fb_entities = media_entities
+                    fb_extra_chunks = extra_text_chunks
+                    if "caption" in (e.reason or ""):
+                        fb_caption = ""
+                        fb_entities = []
+                        if not fb_extra_chunks and caption:
+                            fb_extra_chunks = split_text_entities(
+                                caption, entities or [], TEXT_LIMIT
+                            )
                     fallback_ok = _send_via_public_fallback(
                         client, origin_chat, getattr(message, 'id', 0),
-                        destination_entity, caption, entities, destination_topic_id
+                        destination_entity, fb_caption, fb_entities,
+                        destination_topic_id
                     )
                     if fallback_ok:
+                        if fb_extra_chunks and message_type != "text":
+                            try:
+                                _send_text_chunks(
+                                    client, destination_entity, fb_extra_chunks,
+                                    destination_topic_id
+                                )
+                            except Exception as ex:
+                                errors += 1
+                                logging.error(
+                                    f"Erro enviando texto complementar da msg "
+                                    f"{getattr(message, 'id', None)}: {ex}"
+                                )
                         cloned += 1
                         clean_temp_dir()
                         logging.info(f"Msg {getattr(message, 'id', None)} clonada via fallback web.")
@@ -566,9 +630,6 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                                 start_ts, status_text, estimator=estimator)
                 last_render = time.time()
 
-            except RPCError as e:
-                errors += 1
-                logging.error(f"Erro RPC: {e}")
             except Exception as e:
                 errors += 1
                 logging.error(f"Erro ao processar mensagem {getattr(message, 'id', None)}: {e}")

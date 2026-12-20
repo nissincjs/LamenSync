@@ -30,6 +30,8 @@ PERMANENT_MEDIA_ERROR_MARKERS = (
     "such as games as users",
     "unsupported media",
     "to any kind of inputfilelocation",
+    "caption is too long",
+    "caption_too_long",
 )
 
 # Tipos de midia que nao possuem arquivo baixavel/reenviavel pelo fluxo normal.
