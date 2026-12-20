@@ -80,9 +80,10 @@ from lamensync_core.client_manager import safe_reconnect, ensure_connected, dele
 from lamensync_core.menu_finder import get_menu_from_channel
 from lamensync_core.state_manager import (
     save_resume_state, load_resume_state, delete_resume_state,
-    display_resume_state, get_destination_option
+    display_resume_state, get_destination_option,
+    make_topic_entry, normalize_state, configure_destinations
 )
-from lamensync_core.content_handler import get_chat_input, select_content_type
+from lamensync_core.content_handler import get_chat_input, select_content_type, create_destination_channel
 from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
 from lamensync_core.cloner import clean_temp_dir, get_messages_safely, send_with_retries, download_media_resumable, extract_telegram_thumb, generate_video_thumbnail, send_media_robust
 from lamensync_core.updater import check_for_updates, auto_update, restart_script, get_current_version
@@ -103,6 +104,366 @@ def _shutdown_gracefully():
 atexit.register(_shutdown_gracefully)
 
 
+def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True):
+    """Garante que o topico tenha um canal de destino. Cria sob demanda se preciso."""
+    tid = topic_entry.get('id')
+    label = topic_entry.get('title') or ("Conversa inteira" if tid is None else f"Tópico {tid}")
+
+    if topic_entry.get('destination_chat'):
+        return topic_entry['destination_chat']
+
+    print(f"Criando canal de destino para: {label}...")
+    destination = create_destination_channel(client, origin_chat, tid, fail_soft=True)
+    if not destination:
+        if interactive:
+            try:
+                resp = input(f"Não foi possível criar o canal para '{label}'. "
+                             "Pular este tópico e continuar? (s/n): ").strip().lower()
+            except EOFError:
+                resp = 's'
+            if resp in ('s', 'sim', 'y', 'yes'):
+                topic_entry['skipped'] = True
+                topic_entry['done'] = True
+                return None
+            raise SystemExit(1)
+        print(f"[AVISO] Falha ao criar canal para '{label}'. Pulando tópico.")
+        topic_entry['skipped'] = True
+        topic_entry['done'] = True
+        return None
+
+    dest_id, name, desc = destination
+    topic_entry['destination_chat'] = dest_id
+    topic_entry['channel_name'] = name
+    topic_entry['channel_description'] = desc
+    return dest_id
+
+
+def _get_destination_entity(client, destination_chat):
+    for _ in range(5):
+        try:
+            return client.get_input_entity(destination_chat)
+        except Exception as e:
+            logging.error(f"Erro ao obter entidade de destino: {e}")
+            time.sleep(5)
+    return None
+
+
+def _clone_topic(client, origin_chat, destination_chat, destination_entity,
+                 topic_entry, content_types, should_download,
+                 state, topic_index, status_text):
+    """Clona todas as mensagens pendentes de um topico no seu canal de destino."""
+    topic_id = topic_entry.get('id')
+    last_id = topic_entry.get('last_id', 0)
+    scanned = topic_entry.get('scanned', 0)
+    cloned = topic_entry.get('cloned', 0)
+    ignored = topic_entry.get('ignored', 0)
+    errors = topic_entry.get('errors', 0)
+
+    menu, menu_id = get_menu_from_channel(client, origin_chat, topic_id)
+
+    total_to_scan = 0
+    for _ in range(3):
+        try:
+            total_to_scan = count_to_process(client, origin_chat, topic_id, last_id)
+            break
+        except Exception as e:
+            logging.error(f"Erro ao contar mensagens: {e}")
+            time.sleep(5)
+    print(f"Mensagens a processar: {total_to_scan}")
+
+    processed_since_reconnect = 0
+    start_ts = time.time()
+    last_render = 0.0
+    estimator = TimeEstimator()
+
+    render_progress(scanned, total_to_scan, cloned, ignored, errors,
+                    start_ts, status_text, estimator)
+
+    batch_fail_count = 0
+    while True:
+        batch = get_messages_safely(client, origin_chat, topic_id, last_id, BATCH_SIZE)
+        if not batch:
+            batch_fail_count += 1
+            wait = min(batch_fail_count * 10, 120)
+            logging.warning(f"Batch vazio (tentativa {batch_fail_count}). Aguardando {wait}s...")
+            print(f"\n[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...")
+            time.sleep(wait)
+            ok, new_entity = ensure_connected(client, destination_chat)
+            if ok:
+                destination_entity = new_entity
+                batch_fail_count = 0
+            continue
+        batch_fail_count = 0
+
+        if scanned > 0 and should_download:
+            time.sleep(BATCH_DELAY)
+
+        batch.sort(key=lambda m: m.id)
+
+        for message in batch:
+            try:
+                will_clone = not isinstance(message, MessageService)
+                message_start_time = time.time()
+                message_type = "unknown"
+
+                if will_clone:
+                    scanned += 1
+                    msg_ctx = f"Msg {scanned}/{total_to_scan}"
+                    _cb = lambda action: create_progress_callback(action, msg_ctx)
+                    caption = ""
+                    entities = None
+                    if getattr(message, "caption", None):
+                        caption = message.caption or ""
+                        entities = message.caption_entities or []
+                    elif getattr(message, "message", None):
+                        caption = message.message or ""
+                        entities = message.entities or []
+                    elif getattr(message, "text", None):
+                        caption = message.text or ""
+                        entities = message.entities or []
+
+                    sent = False
+                    media_attempted = None
+
+                    def _make_forward_fn(media_attr, **extra_kwargs):
+                        def fn():
+                            kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
+                            if entities:
+                                kwargs["formatting_entities"] = entities
+                            if extra_kwargs.get("thumb"):
+                                kwargs["thumb"] = extra_kwargs["thumb"]
+                            if extra_kwargs.get("attributes"):
+                                kwargs["attributes"] = extra_kwargs["attributes"]
+                            return client.send_file(destination_entity, media_attr, **kwargs)
+                        return fn
+
+                    def _make_upload_fn(**extra_kwargs):
+                        def fn(filepath, extra=None):
+                            kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
+                            if entities:
+                                kwargs["formatting_entities"] = entities
+                            if extra is not None:
+                                kwargs["thumb"] = extra
+                            elif extra_kwargs.get("thumb"):
+                                kwargs["thumb"] = extra_kwargs["thumb"]
+                            if extra_kwargs.get("attributes"):
+                                kwargs["attributes"] = extra_kwargs["attributes"]
+                            return client.send_file(destination_entity, filepath, **kwargs)
+                        return fn
+
+                    def _make_download_fn(media_attr):
+                        def fn():
+                            return download_media_resumable(client, message.id, media_attr, progress_callback=_cb("Download"))
+                        return fn
+
+                    # FOTO
+                    if not sent and "photo" in content_types and getattr(message, "photo", None):
+                        message_type = "photo"
+                        media_attempted = True
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            caption, entities, should_download,
+                            _make_forward_fn(message.photo),
+                            _make_upload_fn(),
+                            _make_download_fn(message.photo),
+                            topic_id
+                        )
+                        errors += err
+
+                    # VÍDEO
+                    if not sent and "video" in content_types and getattr(message, "video", None):
+                        message_type = "video"
+                        media_attempted = True
+                        doc_attrs = getattr(message.video, 'attributes', None)
+
+                        def _download_and_prep_video():
+                            p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
+                            if not p:
+                                return None
+                            nonlocal_video_thumb = extract_telegram_thumb(client, message.id, message.video)
+                            if not nonlocal_video_thumb:
+                                nonlocal_video_thumb = generate_video_thumbnail(p, message.id)
+                            return p, nonlocal_video_thumb
+
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            caption, entities, should_download,
+                            _make_forward_fn(message.video, supports_streaming=True, attributes=doc_attrs),
+                            _make_upload_fn(supports_streaming=True, attributes=doc_attrs),
+                            _download_and_prep_video,
+                            topic_id
+                        )
+                        errors += err
+
+                    # ÁUDIO
+                    if not sent and "audio" in content_types and getattr(message, "audio", None):
+                        message_type = "audio"
+                        media_attempted = True
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            caption, entities, should_download,
+                            _make_forward_fn(message.audio),
+                            _make_upload_fn(),
+                            _make_download_fn(message.audio),
+                            topic_id
+                        )
+                        errors += err
+
+                    # DOCUMENTO
+                    if not sent and "document" in content_types and getattr(message, "document", None):
+                        message_type = "document"
+                        media_attempted = True
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            caption, entities, should_download,
+                            _make_forward_fn(message.document),
+                            _make_upload_fn(),
+                            _make_download_fn(message.document),
+                            topic_id
+                        )
+                        errors += err
+
+                    # STICKER
+                    if not sent and "sticker" in content_types and getattr(message, "sticker", None):
+                        message_type = "sticker"
+                        media_attempted = True
+
+                        def _sticker_forward():
+                            return client.send_file(destination_entity, message.sticker,
+                                                    progress_callback=_cb("Sending"))
+
+                        def _sticker_upload(filepath):
+                            return client.send_file(destination_entity, filepath,
+                                                    progress_callback=_cb("Upload"))
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            "", [], should_download,
+                            _sticker_forward,
+                            _sticker_upload,
+                            _make_download_fn(message.sticker),
+                            topic_id
+                        )
+                        errors += err
+
+                    # FALLBACK mídia genérica (apenas se nao identificamos tipo especifico)
+                    if not sent and not media_attempted and getattr(message, "media", None):
+                        message_type = "media"
+                        media_attempted = True
+                        sent, err, destination_entity = send_media_robust(
+                            client, destination_entity, origin_chat, message,
+                            caption, entities, should_download,
+                            _make_forward_fn(message.media),
+                            _make_upload_fn(),
+                            _make_download_fn(message.media),
+                            topic_id
+                        )
+                        errors += err
+
+                    # TEXTO (apenas mensagens puramente de texto, sem midia)
+                    if not sent and "text" in content_types and caption and not media_attempted:
+                        message_type = "text"
+                        def _send_text():
+                            if entities:
+                                return client.send_message(destination_entity, caption, formatting_entities=entities)
+                            else:
+                                return client.send_message(destination_entity, caption)
+                        try:
+                            send_with_retries(_send_text)
+                            sent = True
+                        except Exception as e:
+                            errors += 1
+                            logging.error(f"Erro enviando texto {message.id}: {e}")
+
+                    if sent:
+                        cloned += 1
+                        clean_temp_dir()
+                    else:
+                        if media_attempted:
+                            errors += 1
+                            logging.error(f"Falha total ao enviar midia da msg {message.id} "
+                                          f"(tipo: {message_type}). Estado salvo. "
+                                          f"O supervisor vai reiniciar.")
+                            raise SystemExit(3)
+                        else:
+                            ignored += 1
+
+                    msg_delay = MESSAGE_DELAY_TEXT if message_type == "text" else MESSAGE_DELAY_MEDIA
+                    time.sleep(msg_delay)
+                else:
+                    ignored += 1
+
+                last_id = message.id
+                processed_since_reconnect += 1
+
+                if menu_id and message.id == menu_id:
+                    topic_entry['menu_found'] = True
+
+                message_processing_time = time.time() - message_start_time
+                estimator.add_message(message_type, message_processing_time)
+
+                # Salvar estado após CADA mensagem processada
+                topic_entry.update({
+                    'last_id': last_id,
+                    'scanned': scanned,
+                    'cloned': cloned,
+                    'ignored': ignored,
+                    'errors': errors,
+                })
+                state['current_topic_index'] = topic_index
+                state['last_run'] = datetime.now().isoformat()
+                save_resume_state(state)
+
+                if processed_since_reconnect >= RECONNECT_EVERY_N:
+                    if not safe_reconnect(client):
+                        print("Falha ao reconectar.")
+                        break
+                    destination_entity = client.get_input_entity(destination_chat)
+                    processed_since_reconnect = 0
+
+                now = time.time()
+                if (scanned % PROGRESS_UPDATE_EVERY_MSGS == 0) or (now - last_render >= PROGRESS_UPDATE_EVERY_SECS):
+                    render_progress(scanned, total_to_scan, cloned, ignored, errors,
+                                    start_ts, status_text, estimator=estimator)
+                    last_render = now
+
+            except FloodWaitError as e:
+                errors += 1
+                logging.error(f"FloodWait {e.seconds}s")
+                for remaining in range(e.seconds, 0, -1):
+                    time.sleep(1)
+                    if remaining % 30 == 0:
+                        sys.stdout.write(f"\r\033[KAguardando {remaining}s...")
+                        sys.stdout.flush()
+                sys.stdout.write("\r\033[K")
+            except RPCError as e:
+                errors += 1
+                logging.error(f"Erro RPC: {e}")
+            except Exception as e:
+                errors += 1
+                logging.error(f"Erro ao processar mensagem {getattr(message, 'id', None)}: {e}")
+
+    render_progress(scanned, total_to_scan, cloned, ignored, errors,
+                    start_ts, status_text, estimator=estimator)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+    if menu and not topic_entry.get('menu_found'):
+        try:
+            client.send_message(destination_entity, menu)
+            print("Menu adicionado ao final do canal clonado.")
+        except Exception as e:
+            logging.error(f"Erro ao enviar menu: {e}")
+
+    topic_entry.update({
+        'last_id': last_id,
+        'scanned': scanned,
+        'cloned': cloned,
+        'ignored': ignored,
+        'errors': errors,
+    })
+    return destination_entity
+
+
 def main():
     print_header()
 
@@ -120,7 +481,7 @@ def main():
         print(f"Nova versão disponível! Atualizando...")
         if auto_update():
             restart_script()
-            return  # nunca chega aqui (os.execv substitui o processo)
+            return
         else:
             print("Não foi possível atualizar automaticamente.")
             print("Execute 'git pull' manualmente ou continue com a versão atual.\n")
@@ -131,26 +492,24 @@ def main():
 
     api_id, api_hash = get_api_credentials()
     session_name = "lamensync_session"
-    
-    # Loop para lidar com possíveis erros de sessão
+
     max_session_attempts = 3
     session_attempt = 0
-    
+
     while session_attempt < max_session_attempts:
         session_attempt += 1
         client = TelegramClient(session_name, api_id, api_hash)
-        
+
         try:
             print(f"Conectando...")
             client.start()
-            
+
             if not client.is_connected():
                 print("Falha de conexão com o Telegram.")
                 raise SystemExit(1)
-                
-            # Se chegou aqui, a conexão foi bem-sucedida
+
             break
-            
+
         except KeyboardInterrupt:
             _clean_terminal()
             print("\nInterrompido.")
@@ -159,7 +518,7 @@ def main():
             color_print("\n[ ERRO ]", Colors.FAIL)
             print("A sessão está sendo usada em múltiplos endereços IP simultaneamente.")
             print("Isso pode acontecer se você está executando o script em vários dispositivos ou redes.")
-            
+
             if session_attempt < max_session_attempts:
                 print(f"Tentativa {session_attempt}/{max_session_attempts}: Criando uma nova sessão...")
                 deleted = delete_session_files(session_name)
@@ -170,7 +529,7 @@ def main():
                 print("\nNúmero máximo de tentativas atingido. Não foi possível estabelecer uma sessão válida.")
                 print("Tente novamente mais tarde ou verifique se o script não está rodando em outro lugar.")
                 raise SystemExit(1)
-                
+
         except Exception as e:
             print(f"Erro ao conectar: {e}")
             logging.error(f"Erro ao conectar: {e}")
@@ -178,74 +537,48 @@ def main():
 
     try:
         auto_resume = os.getenv("LAMENSYNC_AUTO_RESUME", "0") == "1"
-        state = load_resume_state()
-        
-        if state:
+        saved_state = load_resume_state()
+
+        resuming = False
+        if saved_state:
+            display_resume_state(saved_state)
             if auto_resume:
-                print("\n[SUPERVISOR] Retomando automaticamente...")
-                display_resume_state(state)
-                origin_chat = state['origin_chat']
-                topic_id = state.get('topic_id')
-                destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state, auto_resume=True)
-                content_types = state.get('content_types', ["text", "photo", "video", "audio", "document", "sticker"])
-                last_id = state['last_id']
-                scanned = state['scanned']
-                cloned = state['cloned']
-                ignored = state['ignored']
-                errors = state['errors']
-                menu_found = state.get('menu_found', False)
-                print(f"Retomando clonagem a partir da mensagem {last_id}...")
+                print("[SUPERVISOR] Retomando automaticamente...")
+                resuming = True
             else:
-                display_resume_state(state)
                 print("Deseja retomar a clonagem de onde parou?")
                 print("1 - Sim, retomar")
                 print("2 - Não, começar nova clonagem")
-                
                 choice = timed_input("Escolha uma opção (1-2): ", timeout=120, default="1")
-                
-                if choice == "1":
-                    # Retomar clonagem
-                    origin_chat = state['origin_chat']
-                    topic_id = state.get('topic_id')
-                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, state, auto_resume=True)
-                    content_types = state.get('content_types', ["text", "photo", "video", "audio", "document", "sticker"])
-                    last_id = state['last_id']
-                    scanned = state['scanned']
-                    cloned = state['cloned']
-                    ignored = state['ignored']
-                    errors = state['errors']
-                    menu_found = state.get('menu_found', False)
-                    
-                    print(f"\nRetomando clonagem da mensagem {last_id}...")
-                else:
-                    # Começar nova clonagem
-                    delete_resume_state()
-                    origin_chat, topic_id = get_chat_input()
-                    destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, None)
-                    
-                    if is_content_protected(client, origin_chat):
-                        color_print("\n[ ATENÇÃO ]", Colors.WARNING)
-                        print("Este chat tem proteção de conteúdo ativada!")
-                        print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
-                        print("Para melhor performance, desative 'Restringir salvamento de conteúdo' no chat original.\n")
-                        cont = input("Deseja continuar mesmo assim? (s/n): ").strip().lower()
-                        if cont not in ("s", "sim", "y", "yes"):
-                            print("Operação cancelada pelo usuário.")
-                            return
-                    
-                    content_types = select_content_type()
-                    last_id = 0
-                    scanned = 0
-                    cloned = 0
-                    ignored = 0
-                    errors = 0
-                    menu_found = False
+                resuming = (choice == "1")
+                if resuming:
+                    print("\nRetomando clonagem de onde parou...")
+
+        if resuming:
+            state = normalize_state(saved_state)
+            origin_chat = state['origin_chat']
+            content_types = state.get(
+                'content_types',
+                ["text", "photo", "video", "audio", "document", "sticker"]
+            )
+            content_protected = is_content_protected(client, origin_chat)
         else:
-            # Não há estado salvo, começar nova clonagem
-            origin_chat, topic_id = get_chat_input()
-            destination_chat, channel_name, channel_description, is_resuming = get_destination_option(client, origin_chat, topic_id, None)
-            
-            if is_content_protected(client, origin_chat):
+            if saved_state:
+                delete_resume_state()
+
+            origin_chat, selected_topics = get_chat_input(client)
+            if selected_topics:
+                topics_state = [make_topic_entry(t) for t in selected_topics]
+            else:
+                topics_state = [make_topic_entry({"id": None, "title": None})]
+
+            configure_destinations(client, origin_chat, topics_state)
+            if all(t.get("skipped") for t in topics_state):
+                print("Nenhum tópico selecionado para clonar. Operação cancelada.")
+                return
+
+            content_protected = is_content_protected(client, origin_chat)
+            if content_protected:
                 color_print("\n[ ATENÇÃO ]", Colors.WARNING)
                 print("Este chat tem proteção de conteúdo ativada!")
                 print("O script tentará baixar e reenviar as mídias, o que pode ser mais lento.")
@@ -254,348 +587,67 @@ def main():
                 if cont not in ("s", "sim", "y", "yes"):
                     print("Operação cancelada pelo usuário.")
                     return
-            
-            content_types = select_content_type()
-            last_id = 0
-            scanned = 0
-            cloned = 0
-            ignored = 0
-            errors = 0
-            menu_found = False
 
-        # Obter entidade de destino com retry
-        destination_entity = None
-        for _ in range(5):
-            try:
-                destination_entity = client.get_input_entity(destination_chat)
-                break
-            except Exception as e:
-                logging.error(f"Erro ao obter entidade de destino: {e}")
-                time.sleep(5)
-        if destination_entity is None:
-            logging.critical("Não foi possível obter entidade de destino após 5 tentativas.")
-            raise SystemExit(1)
-        
-        # Verificar se o canal de origem tem proteção de conteúdo
-        content_protected = is_content_protected(client, origin_chat)
+            content_types = select_content_type()
+            state = {
+                'origin_chat': origin_chat,
+                'topics': topics_state,
+                'current_topic_index': 0,
+                'content_types': content_types,
+                'last_run': datetime.now().isoformat(),
+            }
+            save_resume_state(state)
+
         should_download = content_protected
         if should_download:
             print("Modo download ativado (canal com proteção de conteúdo).")
-        
-        menu, menu_id = get_menu_from_channel(client, origin_chat, topic_id)
-        
-        # Contar mensagens com retry
-        total_to_scan = 0
-        for _ in range(3):
-            try:
-                total_to_scan = count_to_process(client, origin_chat, topic_id, last_id)
-                break
-            except Exception as e:
-                logging.error(f"Erro ao contar mensagens: {e}")
-                time.sleep(5)
-        print(f"Mensagens a processar: {total_to_scan}")
 
-        processed_since_reconnect = 0
-        start_ts = time.time()
-        last_render = 0.0
-        status_text = ""
-        
-        # Inicializar estimador de tempo
-        estimator = TimeEstimator()
+        topics_state = state['topics']
+        total_topics = len(topics_state)
 
-        render_progress(scanned, total_to_scan, cloned, ignored, errors, start_ts, status_text, estimator)
-
-        # Loop principal blindado: nunca quebra com erro de rede
-        batch_fail_count = 0
-        while True:
-            # Usar a função segura para obter mensagens
-            batch = get_messages_safely(client, origin_chat, topic_id, last_id, BATCH_SIZE)
-            if not batch:
-                # Pode ser erro de rede — não quebra, tenta de novo
-                batch_fail_count += 1
-                wait = min(batch_fail_count * 10, 120)
-                logging.warning(f"Batch vazio (tentativa {batch_fail_count}). Aguardando {wait}s...")
-                print(f"\n[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...")
-                time.sleep(wait)
-                # Verifica conexão e reconecta se necessário
-                ok, new_entity = ensure_connected(client, destination_chat)
-                if ok:
-                    destination_entity = new_entity
-                    batch_fail_count = 0
+        for topic_index, topic_entry in enumerate(topics_state):
+            if topic_entry.get('done') or topic_entry.get('skipped'):
                 continue
-            batch_fail_count = 0  # Reset ao conseguir batch
 
-            # Pausa entre lotes (apenas para modo download)
-            if scanned > 0 and should_download:
-                time.sleep(BATCH_DELAY)
+            state['current_topic_index'] = topic_index
+            label = topic_entry.get('title') or (
+                "Conversa inteira" if topic_entry.get('id') is None
+                else f"Tópico {topic_entry.get('id')}"
+            )
+            color_print(f"\n=== [{topic_index + 1}/{total_topics}] Clonando: {label} ===", Colors.CYAN)
 
-            batch.sort(key=lambda m: m.id)
+            destination_chat = _ensure_topic_destination(
+                client, origin_chat, topic_entry, interactive=not auto_resume
+            )
+            if destination_chat is None:
+                state['last_run'] = datetime.now().isoformat()
+                save_resume_state(state)
+                continue
 
-            for message in batch:
-                try:
-                    will_clone = not isinstance(message, MessageService)
-                    message_start_time = time.time()
-                    message_type = "unknown"
+            destination_entity = _get_destination_entity(client, destination_chat)
+            if destination_entity is None:
+                logging.critical("Não foi possível obter entidade de destino após 5 tentativas.")
+                raise SystemExit(1)
 
-                    if will_clone:
-                        scanned += 1
-                        msg_ctx = f"Msg {scanned}/{total_to_scan}"
-                        _cb = lambda action: create_progress_callback(action, msg_ctx)
-                        caption = ""
-                        entities = None
-                        if getattr(message, "caption", None):
-                            caption = message.caption or ""
-                            entities = message.caption_entities or []
-                        elif getattr(message, "message", None):
-                            caption = message.message or ""
-                            entities = message.entities or []
-                        elif getattr(message, "text", None):
-                            caption = message.text or ""
-                            entities = message.entities or []
+            if topic_entry.get('channel_name'):
+                print(f"Canal de destino: {topic_entry['channel_name']} ({destination_chat})")
 
-                        sent = False
-                        media_attempted = None
+            status_text = f"[{topic_index + 1}/{total_topics}] {label}"
+            _clone_topic(
+                client, origin_chat, destination_chat, destination_entity,
+                topic_entry, content_types, should_download,
+                state, topic_index, status_text
+            )
 
-                        def _make_forward_fn(media_attr, **extra_kwargs):
-                            def fn():
-                                kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Sending"))
-                                if entities:
-                                    kwargs["formatting_entities"] = entities
-                                if extra_kwargs.get("thumb"):
-                                    kwargs["thumb"] = extra_kwargs["thumb"]
-                                if extra_kwargs.get("attributes"):
-                                    kwargs["attributes"] = extra_kwargs["attributes"]
-                                return client.send_file(destination_entity, media_attr, **kwargs)
-                            return fn
+            topic_entry['done'] = True
+            state['last_run'] = datetime.now().isoformat()
+            save_resume_state(state)
+            print(f"Tópico concluído: {label}")
 
-                        def _make_upload_fn(**extra_kwargs):
-                            def fn(filepath, extra=None):
-                                kwargs = dict(caption=caption, supports_streaming=extra_kwargs.get('supports_streaming', False), progress_callback=_cb("Upload"))
-                                if entities:
-                                    kwargs["formatting_entities"] = entities
-                                if extra is not None:
-                                    kwargs["thumb"] = extra
-                                elif extra_kwargs.get("thumb"):
-                                    kwargs["thumb"] = extra_kwargs["thumb"]
-                                if extra_kwargs.get("attributes"):
-                                    kwargs["attributes"] = extra_kwargs["attributes"]
-                                return client.send_file(destination_entity, filepath, **kwargs)
-                            return fn
-
-                        def _make_download_fn(media_attr):
-                            def fn():
-                                return download_media_resumable(client, message.id, media_attr, progress_callback=_cb("Download"))
-                            return fn
-
-                        # FOTO
-                        if not sent and "photo" in content_types and getattr(message, "photo", None):
-                            message_type = "photo"
-                            media_attempted = True
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                caption, entities, should_download,
-                                _make_forward_fn(message.photo),
-                                _make_upload_fn(),
-                                _make_download_fn(message.photo),
-                                topic_id
-                            )
-                            errors += err
-
-                        # VÍDEO
-                        if not sent and "video" in content_types and getattr(message, "video", None):
-                            message_type = "video"
-                            media_attempted = True
-                            doc_attrs = getattr(message.video, 'attributes', None)
-
-                            def _download_and_prep_video():
-                                p = download_media_resumable(client, message.id, message.video, progress_callback=_cb("Download"))
-                                if not p:
-                                    return None
-                                nonlocal_video_thumb = extract_telegram_thumb(client, message.id, message.video)
-                                if not nonlocal_video_thumb:
-                                    nonlocal_video_thumb = generate_video_thumbnail(p, message.id)
-                                return p, nonlocal_video_thumb
-
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                caption, entities, should_download,
-                                _make_forward_fn(message.video, supports_streaming=True, attributes=doc_attrs),
-                                _make_upload_fn(supports_streaming=True, attributes=doc_attrs),
-                                _download_and_prep_video,
-                                topic_id
-                            )
-                            errors += err
-
-                        # ÁUDIO
-                        if not sent and "audio" in content_types and getattr(message, "audio", None):
-                            message_type = "audio"
-                            media_attempted = True
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                caption, entities, should_download,
-                                _make_forward_fn(message.audio),
-                                _make_upload_fn(),
-                                _make_download_fn(message.audio),
-                                topic_id
-                            )
-                            errors += err
-
-                        # DOCUMENTO
-                        if not sent and "document" in content_types and getattr(message, "document", None):
-                            message_type = "document"
-                            media_attempted = True
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                caption, entities, should_download,
-                                _make_forward_fn(message.document),
-                                _make_upload_fn(),
-                                _make_download_fn(message.document),
-                                topic_id
-                            )
-                            errors += err
-
-                        # STICKER
-                        if not sent and "sticker" in content_types and getattr(message, "sticker", None):
-                            message_type = "sticker"
-                            media_attempted = True
-
-                            def _sticker_forward():
-                                return client.send_file(destination_entity, message.sticker,
-                                                        progress_callback=_cb("Sending"))
-
-                            def _sticker_upload(filepath):
-                                return client.send_file(destination_entity, filepath,
-                                                        progress_callback=_cb("Upload"))
-
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                "", [], should_download,
-                                _sticker_forward,
-                                _sticker_upload,
-                                _make_download_fn(message.sticker),
-                                topic_id
-                            )
-                            errors += err
-
-                        # FALLBACK mídia genérica (apenas se nao identificamos tipo especifico)
-                        if not sent and not media_attempted and getattr(message, "media", None):
-                            message_type = "media"
-                            media_attempted = True
-                            sent, err, destination_entity = send_media_robust(
-                                client, destination_entity, origin_chat, message,
-                                caption, entities, should_download,
-                                _make_forward_fn(message.media),
-                                _make_upload_fn(),
-                                _make_download_fn(message.media),
-                                topic_id
-                            )
-                            errors += err
-
-                        # TEXTO (apenas mensagens puramente de texto, sem midia)
-                        if not sent and "text" in content_types and caption and not media_attempted:
-                            message_type = "text"
-                            def _send_text():
-                                if entities:
-                                    return client.send_message(destination_entity, caption, formatting_entities=entities)
-                                else:
-                                    return client.send_message(destination_entity, caption)
-                            try:
-                                send_with_retries(_send_text)
-                                sent = True
-                            except Exception as e:
-                                errors += 1
-                                logging.error(f"Erro enviando texto {message.id}: {e}")
-
-                        if sent:
-                            cloned += 1
-                            clean_temp_dir()
-                        else:
-                            if media_attempted:
-                                errors += 1
-                                logging.error(f"Falha total ao enviar midia da msg {message.id} "
-                                              f"(tipo: {message_type}). Estado salvo. "
-                                              f"O supervisor vai reiniciar.")
-                                raise SystemExit(3)
-                            else:
-                                ignored += 1
-
-                        # Delay dinâmico: texto 2s, mídia/download 3s
-                        msg_delay = MESSAGE_DELAY_TEXT if message_type == "text" else MESSAGE_DELAY_MEDIA
-                        time.sleep(msg_delay)
-                    else:
-                        ignored += 1
-
-                    last_id = message.id
-                    processed_since_reconnect += 1
-
-                    if menu_id and message.id == menu_id:
-                        menu_found = True
-
-                    # Calcular tempo de processamento da mensagem e adicionar ao estimador
-                    message_processing_time = time.time() - message_start_time
-                    estimator.add_message(message_type, message_processing_time)
-
-                    # Salvar estado após CADA mensagem processada
-                    state = {
-                        'origin_chat': origin_chat,
-                        'topic_id': topic_id,
-                        'destination_chat': destination_chat,
-                        'channel_name': channel_name,
-                        'channel_description': channel_description,
-                        'last_id': last_id,
-                        'scanned': scanned,
-                        'cloned': cloned,
-                        'ignored': ignored,
-                        'errors': errors,
-                        'content_types': content_types,
-                        'menu_found': menu_found,
-                        'last_run': datetime.now().isoformat()
-                    }
-                    save_resume_state(state)
-
-                    if processed_since_reconnect >= RECONNECT_EVERY_N:
-                        if not safe_reconnect(client):
-                            print("Falha ao reconectar.")
-                            break
-                        destination_entity = client.get_input_entity(destination_chat)
-                        processed_since_reconnect = 0
-
-                    now = time.time()
-                    if (scanned % PROGRESS_UPDATE_EVERY_MSGS == 0) or (now - last_render >= PROGRESS_UPDATE_EVERY_SECS):
-                        render_progress(scanned, total_to_scan, cloned, ignored, errors, start_ts, estimator=estimator)
-                        last_render = now
-
-                except FloodWaitError as e:
-                    errors += 1
-                    logging.error(f"FloodWait {e.seconds}s")
-                    for remaining in range(e.seconds, 0, -1):
-                        time.sleep(1)
-                        if remaining % 30 == 0:
-                            sys.stdout.write(f"\r\033[KAguardando {remaining}s...")
-                            sys.stdout.flush()
-                    sys.stdout.write("\r\033[K")
-                except RPCError as e:
-                    errors += 1
-                    logging.error(f"Erro RPC: {e}")
-                except Exception as e:
-                    errors += 1
-                    logging.error(f"Erro ao processar mensagem {getattr(message,'id',None)}: {e}")
-
-        render_progress(scanned, total_to_scan, cloned, ignored, errors, start_ts, estimator=estimator)
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-
-        if menu and not menu_found:
-            try:
-                client.send_message(destination_entity, menu)
-                print("Menu adicionado ao final do canal clonado.")
-            except Exception as e:
-                logging.error(f"Erro ao enviar menu: {e}")
-
-        clean_temp_dir()
-        delete_resume_state()  # Excluir estado ao finalizar com sucesso
-
-        color_print("\nClonagem concluída!", Colors.GREEN)
+        if all(t.get('done') or t.get('skipped') for t in topics_state):
+            clean_temp_dir()
+            delete_resume_state()
+            color_print("\nClonagem concluída!", Colors.GREEN)
 
     except KeyboardInterrupt:
         _clean_terminal()
@@ -606,6 +658,7 @@ def main():
             client.disconnect()
         except Exception:
             pass
+
 
 if __name__ == "__main__":
     from lamensync_core.supervisor import supervised_main

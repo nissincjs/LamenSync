@@ -1,31 +1,68 @@
 import sys
+import time
 import logging
 from telethon.tl.functions.channels import CreateChannelRequest, GetFullChannelRequest
+from telethon.errors.rpcerrorlist import FloodWaitError
 
 from lamensync_core.ui_helpers import Colors, color_print
 from lamensync_core.menu_finder import get_topic_name
+from lamensync_core.topic_selector import is_forum_chat, list_forum_topics, choose_topics
 
-def get_chat_input():
+
+def get_chat_input(client=None):
     color_print("\n=== CONFIGURAÇÃO DO CHAT DE ORIGEM ===", Colors.CYAN)
     origin_chat = input("Digite o ID do chat de origem (ID numérico, ex.: -1001234567890): ").strip()
-    is_topic = input("É um tópico específico dentro de um grupo/supergrupo? (s/n): ").strip().lower()
-    topic_id = None
-    if is_topic in ('s', 'sim', 'y', 'yes'):
-        topic_id_str = input("Digite o ID do tópico (o número do tópico): ").strip()
-        try:
-            topic_id = int(topic_id_str)
-            print(f"OK: Tópico {topic_id} do chat {origin_chat}")
-        except ValueError:
-            print("ID de tópico inválido. Continuando sem tópico.")
-            topic_id = None
     try:
         origin_chat = int(origin_chat)
-        return origin_chat, topic_id
     except ValueError:
         print("O ID do chat de origem deve ser um número inteiro.")
         raise SystemExit(1)
 
-def create_destination_channel(client, origin_chat_id, topic_id=None):
+    forum = None
+    chat_title = None
+    if client is not None:
+        try:
+            full = client(GetFullChannelRequest(origin_chat))
+            chat_title = getattr(full.chats[0], "title", None)
+        except Exception as e:
+            logging.error(f"Erro ao obter dados do chat de origem: {e}")
+        forum = is_forum_chat(client, origin_chat)
+
+    if forum:
+        print("Buscando tópicos do fórum...")
+        topics = list_forum_topics(client, origin_chat)
+        if topics:
+            print(f"{len(topics)} tópico(s) encontrado(s).")
+            selected = choose_topics(topics, chat_title=chat_title)
+            if selected is None:
+                print("Operação cancelada pelo usuário.")
+                raise SystemExit(0)
+            return origin_chat, selected
+        print("Não foi possível listar os tópicos do fórum. Informe o tópico manualmente.")
+    elif forum is False:
+        print("Este chat não é um fórum; a conversa inteira será clonada.")
+        return origin_chat, []
+
+    # Fallback: seleção manual de um tópico (fluxo antigo)
+    is_topic = input("É um tópico específico dentro de um grupo/supergrupo? (s/n): ").strip().lower()
+    if is_topic in ('s', 'sim', 'y', 'yes'):
+        topic_id_str = input("Digite o ID do tópico (o número do tópico): ").strip()
+        try:
+            topic_id = int(topic_id_str)
+            title = None
+            if client is not None:
+                title = get_topic_name(client, origin_chat, topic_id)
+            title = title or f"Tópico {topic_id}"
+            print(f"OK: Tópico {topic_id} ({title}) do chat {origin_chat}")
+            return origin_chat, [{"id": topic_id, "title": title,
+                                  "pinned": False, "closed": False}]
+        except ValueError:
+            print("ID de tópico inválido. Continuando sem tópico.")
+
+    return origin_chat, []
+
+
+def create_destination_channel(client, origin_chat_id, topic_id=None, fail_soft=False):
     try:
         origin_full = client(GetFullChannelRequest(origin_chat_id))
         origin_title = origin_full.chats[0].title
@@ -41,11 +78,22 @@ def create_destination_channel(client, origin_chat_id, topic_id=None):
         else:
             channel_title = f"{origin_title} - Clone"
 
-        channel = client(CreateChannelRequest(
-            title=channel_title,
-            about="Canal gerado automaticamente para clonagem de mensagens.",
-            megagroup=False
-        ))
+        channel = None
+        for attempt in range(1, 4):
+            try:
+                channel = client(CreateChannelRequest(
+                    title=channel_title,
+                    about="Canal gerado automaticamente para clonagem de mensagens.",
+                    megagroup=False
+                ))
+                break
+            except FloodWaitError as e:
+                if attempt >= 3:
+                    raise
+                logging.warning(f"FloodWait {e.seconds}s ao criar canal. Aguardando...")
+                print(f"Aguardando {e.seconds}s (limite do Telegram) para criar o canal...")
+                time.sleep(e.seconds)
+
         channel_id = channel.chats[0].id
         channel_description = "Canal gerado automaticamente para clonagem de mensagens."
         print(f"Canal criado: {channel_title} | ID: {channel_id}")
@@ -60,6 +108,8 @@ def create_destination_channel(client, origin_chat_id, topic_id=None):
             print("- ID do tópico pode estar incorreto")
         print(f"Detalhes técnicos: {e}")
         logging.error(f"Erro ao criar canal de destino: {e}")
+        if fail_soft:
+            return None
         raise SystemExit(1)
 
 def select_content_type():

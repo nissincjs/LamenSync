@@ -8,30 +8,107 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 from lamensync_core.config import RESUME_FILE
 from lamensync_core.ui_helpers import Colors, color_print, timed_input
 
+
+def make_topic_entry(topic):
+    """Cria a estrutura de estado de um topico (ou da conversa inteira quando id=None)."""
+    tid = topic.get("id")
+    title = topic.get("title")
+    return {
+        "id": tid,
+        "title": title,
+        "destination_chat": None,
+        "channel_name": None,
+        "channel_description": None,
+        "last_id": 0,
+        "scanned": 0,
+        "cloned": 0,
+        "ignored": 0,
+        "errors": 0,
+        "menu_found": False,
+        "done": False,
+        "skipped": False,
+    }
+
+
+def normalize_state(state):
+    """Migra estado antigo (topic_id unico) para o formato multi-topico."""
+    if not isinstance(state, dict):
+        return None
+
+    if not isinstance(state.get("topics"), list):
+        if "destination_chat" not in state:
+            return None
+        tid = state.get("topic_id")
+        entry = make_topic_entry({
+            "id": tid,
+            "title": f"Tópico {tid}" if tid else None,
+        })
+        entry.update({
+            "destination_chat": state.get("destination_chat"),
+            "channel_name": state.get("channel_name", "Canal desconhecido"),
+            "channel_description": state.get("channel_description", "Descrição não disponível"),
+            "last_id": state.get("last_id", 0),
+            "scanned": state.get("scanned", 0),
+            "cloned": state.get("cloned", 0),
+            "ignored": state.get("ignored", 0),
+            "errors": state.get("errors", 0),
+            "menu_found": state.get("menu_found", False),
+            "done": False,
+            "skipped": False,
+        })
+        state["topics"] = [entry]
+        state["current_topic_index"] = 0
+
+    defaults = make_topic_entry({"id": None, "title": None})
+    for entry in state["topics"]:
+        if not isinstance(entry, dict):
+            return None
+        for key, value in defaults.items():
+            entry.setdefault(key, value)
+
+    state.setdefault("current_topic_index", 0)
+    if state["current_topic_index"] is None or state["current_topic_index"] >= len(state["topics"]):
+        state["current_topic_index"] = 0
+    return state
+
+
 def save_resume_state(state):
     """Salva o estado atual da clonagem para retomada posterior - SEM MENSAGEM NA TELA"""
     try:
         with open(RESUME_FILE, "w", encoding="utf-8") as file:
-            json.dump(state, file, indent=2)
+            json.dump(state, file, indent=2, ensure_ascii=False)
     except Exception as e:
         logging.error(f"Erro ao salvar estado: {e}")
+
 
 def load_resume_state():
     """Carrega o estado salvo da clonagem"""
     if not os.path.exists(RESUME_FILE):
         return None
-    
+
     try:
         with open(RESUME_FILE, "r", encoding="utf-8") as file:
             state = json.load(file)
-        
-        # Validar estado mínimo necessário
-        required_keys = ['origin_chat', 'destination_chat', 'last_id', 'scanned', 'cloned', 'ignored', 'errors']
-        for key in required_keys:
-            if key not in state:
-                print(f"Estado inválido: chave '{key}' ausente.")
+
+        if not isinstance(state, dict) or "origin_chat" not in state:
+            print("Estado inválido: chave 'origin_chat' ausente.")
+            return None
+
+        if "topics" not in state:
+            required_keys = ['destination_chat', 'last_id', 'scanned', 'cloned', 'ignored', 'errors']
+            for key in required_keys:
+                if key not in state:
+                    print(f"Estado inválido: chave '{key}' ausente.")
+                    return None
+        else:
+            if not state["topics"]:
+                print("Estado inválido: nenhum tópico salvo.")
                 return None
-        
+
+        state = normalize_state(state)
+        if state is None:
+            print("Estado inválido: estrutura não reconhecida.")
+            return None
         return state
     except json.JSONDecodeError:
         print("Erro: Arquivo de estado corrompido ou inválido.")
@@ -39,6 +116,7 @@ def load_resume_state():
     except Exception as e:
         logging.error(f"Erro ao carregar estado: {e}")
         return None
+
 
 def delete_resume_state():
     """Exclui o arquivo de estado"""
@@ -49,26 +127,116 @@ def delete_resume_state():
     except Exception as e:
         logging.error(f"Erro ao excluir arquivo de estado: {e}")
 
+
 def display_resume_state(state):
     """Exibe informações sobre o estado salvo"""
+    state = normalize_state(state) or state
     color_print("\n=== ESTADO SALVO ENCONTRADO ===", Colors.CYAN)
     print(f"Canal de origem: {state.get('origin_chat', 'Desconhecido')}")
-    if state.get('topic_id'):
-        print(f"Tópico: {state['topic_id']}")
-    print(f"Canal de destino: {state.get('destination_chat', 'Desconhecido')}")
-    print(f"Nome do canal: {state.get('channel_name', 'Desconhecido')}")
-    print(f"Última mensagem processada: {state.get('last_id', 'Desconhecido')}")
     print(f"Data da última execução: {state.get('last_run', 'Desconhecida')}")
-    print(f"Total processado: {state.get('scanned', 'Desconhecido')} mensagens")
-    print(f"Clonadas: {state.get('cloned', 'Desconhecido')}")
-    print(f"Ignoradas: {state.get('ignored', 'Desconhecido')}")
-    print(f"Erros: {state.get('errors', 'Desconhecido')}")
+    content_types = state.get('content_types')
+    if content_types:
+        print(f"Tipos de conteúdo: {', '.join(content_types)}")
+    topics = state.get('topics') or []
+    print(f"Tópicos ({len(topics)}):")
+    for i, entry in enumerate(topics, start=1):
+        label = entry.get('title') or "Conversa inteira"
+        tid = entry.get('id')
+        if entry.get('skipped'):
+            status = "pulado"
+        elif entry.get('done'):
+            status = "concluído"
+        elif entry.get('last_id'):
+            status = "em andamento"
+        else:
+            status = "pendente"
+        id_str = f" (ID {tid})" if tid is not None else ""
+        print(f"  {i}. {label}{id_str} — {status}")
+        if entry.get('destination_chat'):
+            print(f"     Canal: {entry.get('channel_name') or 'Desconhecido'} "
+                  f"(ID {entry['destination_chat']})")
+        print(f"     Processado: {entry.get('scanned', 0)} | "
+              f"Clonadas: {entry.get('cloned', 0)} | "
+              f"Ignoradas: {entry.get('ignored', 0)} | "
+              f"Erros: {entry.get('errors', 0)} | "
+              f"Última mensagem: {entry.get('last_id', 0)}")
     print("==============================\n")
+
+
+def configure_destinations(client, origin_chat, topics):
+    """Define o canal de destino de cada topico selecionado.
+
+    - 1 topico: fluxo antigo (criar novo ou usar existente).
+    - Varios topicos: criar automaticamente um canal por topico (sob demanda)
+      ou configurar manualmente cada um.
+    """
+    active = [t for t in topics if not t.get("skipped")]
+    if not active:
+        return
+
+    if len(active) == 1:
+        entry = active[0]
+        dest, name, desc, _ = get_destination_option(client, origin_chat, entry.get("id"), None)
+        entry["destination_chat"] = dest
+        entry["channel_name"] = name
+        entry["channel_description"] = desc
+        return
+
+    color_print("\n=== CONFIGURAÇÃO DOS CANAIS DE DESTINO ===", Colors.CYAN)
+    print(f"Você selecionou {len(active)} tópicos. Cada tópico será clonado em seu próprio canal.")
+    print("1 - Criar automaticamente um canal novo para cada tópico (recomendado)")
+    print("2 - Configurar o canal de cada tópico manualmente")
+    choice = input("Escolha (1-2, default=1): ").strip() or "1"
+    while choice not in ("1", "2"):
+        print("Opção inválida.")
+        choice = input("Escolha (1-2, default=1): ").strip() or "1"
+
+    if choice == "1":
+        print("Os canais serão criados automaticamente, um por tópico, "
+              "imediatamente antes de clonar cada tópico.")
+        return
+
+    for idx, entry in enumerate(topics, start=1):
+        if entry.get("skipped"):
+            continue
+        label = entry.get("title") or "Conversa inteira"
+        tid = entry.get("id")
+        id_str = f"ID {tid}" if tid is not None else "sem tópico"
+        print(f"\n[{idx}/{len(topics)}] {label} ({id_str})")
+        while True:
+            print("  1 - Criar novo canal automaticamente")
+            print("  2 - Usar canal existente")
+            print("  3 - Pular este tópico")
+            opt = input("  Escolha (1-3, default=1): ").strip() or "1"
+            if opt == "1":
+                break
+            if opt == "3":
+                entry["skipped"] = True
+                entry["done"] = True
+                print("  Tópico pulado.")
+                break
+            if opt == "2":
+                dest_raw = input("  Digite o ID do canal de destino: ").strip()
+                try:
+                    dest_id = int(dest_raw)
+                    client.get_input_entity(dest_id)
+                    full = client(GetFullChannelRequest(dest_id))
+                    name = full.chats[0].title
+                    entry["destination_chat"] = dest_id
+                    entry["channel_name"] = name
+                    entry["channel_description"] = "Canal existente"
+                    print(f"  Usando canal existente: {name}")
+                    break
+                except Exception as e:
+                    print(f"  Erro ao acessar canal de destino: {e}. Tente novamente.")
+                    continue
+            print("  Opção inválida.")
+
 
 def get_destination_option(client, origin_chat, topic_id, state=None, auto_resume=False):
     """Obtém a opção de canal de destino (novo, existente ou retomar)"""
     from lamensync_core.content_handler import create_destination_channel
-    
+
     if state:
         if auto_resume:
             try:
@@ -87,7 +255,7 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
         sys.stdout.flush()
 
         choice = timed_input("Escolha uma opção (1-3): ", timeout=120, default="1")
-        
+
         if choice == "1":
             try:
                 destination_entity = client.get_input_entity(state['destination_chat'])
@@ -97,7 +265,7 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
                 print(f"Erro ao acessar canal de destino salvo: {e}")
                 logging.error(f"Erro ao acessar canal de destino salvo: {e}")
                 raise SystemExit(1)
-        
+
         elif choice == "2":
             destination_chat = input("Digite o ID do canal de destino: ").strip()
             try:
@@ -112,22 +280,22 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
                 print(f"Erro ao acessar canal de destino: {e}")
                 print("Por favor, tente novamente.")
                 return get_destination_option(client, origin_chat, topic_id, None)
-        
+
         elif choice == "3":
             destination_chat, channel_name, channel_description = create_destination_channel(client, origin_chat, topic_id)
             return destination_chat, channel_name, channel_description, False
-    
+
     else:
         color_print("\n=== CONFIGURAÇÃO DO CANAL DE DESTINO ===", Colors.CYAN)
         print("1 - Criar um novo canal automaticamente")
         print("2 - Usar um canal existente")
-        
+
         choice = input("Escolha uma opção (1-2): ").strip()
-        
+
         if choice == "1":
             destination_chat, channel_name, channel_description = create_destination_channel(client, origin_chat, topic_id)
             return destination_chat, channel_name, channel_description, False
-        
+
         elif choice == "2":
             destination_chat = input("Digite o ID do canal de destino: ").strip()
             try:
@@ -142,6 +310,6 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
                 print(f"Erro ao acessar canal de destino: {e}")
                 print("Por favor, tente novamente.")
                 return get_destination_option(client, origin_chat, topic_id, None)
-    
+
     print("Opção inválida. Tente novamente.")
     return get_destination_option(client, origin_chat, topic_id, state)
