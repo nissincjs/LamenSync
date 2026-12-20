@@ -363,12 +363,11 @@ class Renderer:
         return lines
 
     def render(self, force=False):
+        # Sempre redesenha: prompts/menus precisam aparecer imediatamente antes
+        # de o app bloquear esperando tecla (o throttle antigo escondia a caixa).
         if not self.t.ansi:
             return
-        now = time.time()
-        if not force and (now - self._last_render) < 0.05:
-            return
-        self._last_render = now
+        self._last_render = time.time()
         frame = self._render_frame()
         out = "\033[H" + "\r\n".join(line + "\033[K" for line in frame) + "\033[J\033[?25l"
         self.t.write(out)
