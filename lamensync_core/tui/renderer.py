@@ -236,7 +236,13 @@ class Renderer:
         body_width = max(1, inner - 2)
 
         total = len(items)
-        visible = max(1, min(total, max_rows - 2))
+        max_rows = max(4, max_rows)
+        if total <= max_rows - 2:
+            visible = max(1, total)
+            need_scroll = False
+        else:
+            visible = max(1, max_rows - 3)  # topo + itens + rolagem + base
+            need_scroll = True
         if cursor < 0:
             cursor = 0
         if cursor >= total:
@@ -252,11 +258,16 @@ class Renderer:
             selected = idx == cursor
             text = item.get("text", "")
             checked = item.get("checked", None)
-            if checked is None:
+            if item.get("action"):
+                body = f"[ {text} ]"
+                suffix = item.get("suffix")
+                if suffix:
+                    body += f"  {suffix}"
+            elif checked is None:
                 body = f"  {text}"
             else:
                 box = "[x]" if checked else "[ ]"
-                body = f" {box} {text}"
+                body = f"{box} {text}"
             body = truncate_text(body, body_width)
             pointer = "❯" if self.t.unicode else ">"
             if not selected:
@@ -267,12 +278,13 @@ class Renderer:
                     content = f"\033[7m{content}\033[0m"
                 else:
                     content = ">" + content[1:]
-            elif self.t.color and checked is True:
+            elif self.t.color and (checked is True or item.get("action")):
                 content = self.colorize(content, "green")
             lines.append(f"{v} {content} {v}")
-        if total > visible:
+        if need_scroll:
             scroll_txt = f"... {start + 1}-{end} de {total}"
             lines.append(self.colorize(f"{v} {pad_text(scroll_txt, inner)} {v}", "dim"))
+        lines.append(self.colorize(self._box_bottom(width), "cyan"))
         return lines[:max_rows]
 
     def _render_prompt_lines(self, width):
@@ -337,7 +349,7 @@ class Renderer:
                 bottom_blocks.append(self.colorize(truncate_text(self.transfer_line, width - 1), "magenta"))
         if self.menu:
             remaining = max(4, height - 2 - len(bottom_blocks) - 2)
-            max_menu = max(3, min(len(self.menu["items"]) + 2, remaining // 2 + 2))
+            max_menu = max(4, min(len(self.menu["items"]) + 3, remaining // 2 + 3))
             menu_lines = self._render_menu_lines(width, max_menu)
             bottom_blocks.extend(menu_lines)
 

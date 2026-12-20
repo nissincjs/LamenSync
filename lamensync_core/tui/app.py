@@ -222,12 +222,14 @@ class TuiApp:
     def multiselect(self, title, options, preselected=None):
         selected = set(preselected or [])
         items = [{"text": opt, "checked": i in selected} for i, opt in enumerate(options)]
-        items.append({"text": "Continuar", "checked": None})
+        items.append({"text": "Continuar", "checked": None, "action": True, "suffix": ""})
         cursor = 0
 
         def sync():
             for i, opt in enumerate(options):
                 items[i]["checked"] = i in selected
+            n = len(selected)
+            items[-1]["suffix"] = f"({n} selecionado(s))" if n else "(nenhum selecionado)"
 
         while True:
             sync()
