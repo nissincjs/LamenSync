@@ -70,7 +70,14 @@ def get_update_info():
             local_commit = _git_output(local_res)
             remote_commit = _git_output(remote_res)
             if local_commit and remote_commit:
-                if local_commit == remote_commit:
+                # Atualizacao so existe se origin/main tiver commits que o HEAD ainda nao tem.
+                # Se origin/main ja e ancestral do HEAD (ex.: branch a frente da main), esta atualizado.
+                ancestor = _run_git(["merge-base", "--is-ancestor", "origin/main", "HEAD"])
+                up_to_date = (
+                    local_commit == remote_commit
+                    or (ancestor is not None and ancestor.returncode == 0)
+                )
+                if up_to_date:
                     return {
                         "available": False,
                         "local_version": local_version,
@@ -114,29 +121,41 @@ def check_for_updates():
 
 def auto_update():
     """
-    Executa git pull --ff-only origin main no diretório do script.
-    Retorna:
-        True  -> pull bem-sucedido
-        False -> falha no pull
+    Atualiza o repositório para a versão mais recente de origin/main.
+    Retorna True apenas se o HEAD realmente mudou.
     """
     script_dir = _script_dir()
     try:
-        result = subprocess.run(
-            ["git", "pull", "--ff-only", "origin", "main"],
-            cwd=script_dir,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if result.returncode == 0:
-            out = (result.stdout or "").strip()
-            if out:
-                print(out)
-            return True
-        err = (result.stderr or result.stdout or "").strip()
-        if err:
-            print(f"  [AVISO] git pull falhou: {err}")
-        return False
+        def run(args):
+            return subprocess.run(
+                ["git"] + args,
+                cwd=script_dir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        before = _git_output(run(["rev-parse", "HEAD"]))
+
+        result = run(["pull", "--ff-only", "origin", "main"])
+        if result.returncode != 0:
+            # Branch divergente/diferente da main: tenta merge da origin/main
+            result = run(["merge", "--no-edit", "origin/main"])
+        out = (result.stdout or "").strip()
+        if out:
+            print(out)
+
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            if err:
+                print(f"  [AVISO] Atualização falhou: {err}")
+            return False
+
+        after = _git_output(run(["rev-parse", "HEAD"]))
+        if before and after and before == after:
+            print("  [AVISO] Nenhuma alteração aplicada (já está atualizado).")
+            return False
+        return True
     except FileNotFoundError:
         print("  [AVISO] git não encontrado no sistema. Atualização automática indisponível.")
         return False
