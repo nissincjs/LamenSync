@@ -131,7 +131,11 @@ def try_public_web_download(client, origin_chat, message_id):
         try:
             filepath = _download_file(url, message_id)
             logging.info(f"Fallback web: mídia baixada de {url} -> {filepath}")
-            print(f"  [FALLBACK WEB] Mídia da msg {message_id} baixada pelo preview público.")
+            try:
+                from lamensync_core.progress_renderer import log_above
+                log_above(f"  [FALLBACK WEB] Mídia da msg {message_id} baixada pelo preview público.")
+            except Exception:
+                print(f"  [FALLBACK WEB] Mídia da msg {message_id} baixada pelo preview público.")
             return filepath
         except Exception as e:
             logging.warning(f"Fallback web: URL {url} falhou: {e}")

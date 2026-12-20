@@ -85,7 +85,10 @@ from lamensync_core.state_manager import (
 )
 from lamensync_core.content_handler import get_chat_input, select_content_type, create_destination_channel
 from lamensync_core.forum_destination import create_destination_topic
-from lamensync_core.progress_renderer import render_progress, count_to_process, create_progress_callback
+from lamensync_core.progress_renderer import (
+    render_progress, count_to_process, create_progress_callback,
+    log_above, end_progress, reset_progress,
+)
 from lamensync_core.cloner import (
     clean_temp_dir, get_messages_safely, send_with_retries,
     download_media_resumable, extract_telegram_thumb, generate_video_thumbnail,
@@ -267,7 +270,8 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
             batch_fail_count += 1
             wait = min(batch_fail_count * 10, 120)
             logging.warning(f"Falha ao obter mensagens (tentativa {batch_fail_count}). Aguardando {wait}s...")
-            print(f"\n[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...")
+            log_above(f"[RETRY] Falha ao obter mensagens. Tentando novamente em {wait}s...",
+                      color=Colors.WARNING)
             time.sleep(wait)
             ok, new_entity = ensure_connected(client, destination_chat)
             if ok:
@@ -332,17 +336,14 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                             f"unidades; enviando primeira parte na mídia e restante em "
                             f"{len(extra_text_chunks)} bloco(s)."
                         )
-                        print(f"\n  [LEGENDA LONGA] Msg {message.id}: primeira parte da legenda "
-                              f"vai na mídia e o restante em {len(extra_text_chunks)} "
-                              f"mensagem(ns) abaixo.")
 
                     sent = False
                     media_attempted = None
                     if unsupported_reason:
                         logging.warning(f"Mídia não suportada ({unsupported_reason}) na msg {message.id}; "
                                         f"tentando fallback público.")
-                        print(f"\n  [AVISO] Mídia não suportada ({unsupported_reason}) na msg {message.id}; "
-                              f"tentando fallback web...")
+                        log_above(f"[AVISO] Mídia não suportada ({unsupported_reason}) na msg {message.id}; "
+                                  f"tentando fallback web...", color=Colors.WARNING)
                         if _send_via_public_fallback(
                             client, origin_chat, message.id, destination_entity,
                             caption_state['text'], caption_state['entities'],
@@ -411,8 +412,9 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                                     f"Telegram rejeitou a legenda da msg {message.id}; "
                                     f"reenviando mídia sem legenda e texto abaixo."
                                 )
-                                print(f"\n  [AVISO] Legenda rejeitada na msg {message.id}; "
-                                      f"reenviando mídia sem legenda e o texto abaixo.")
+                                log_above(f"[AVISO] Legenda rejeitada na msg {message.id}; "
+                                          f"reenviando mídia sem legenda e o texto abaixo.",
+                                          color=Colors.WARNING)
                                 head_text = caption_state['text']
                                 head_entities = caption_state['entities'] or []
                                 caption_state['text'] = ""
@@ -637,7 +639,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
                 if processed_since_reconnect >= RECONNECT_EVERY_N:
                     if not safe_reconnect(client):
-                        print("Falha ao reconectar.")
+                        log_above("Falha ao reconectar.", color=Colors.FAIL)
                         break
                     destination_entity = client.get_input_entity(destination_chat)
                     processed_since_reconnect = 0
@@ -660,8 +662,8 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
             except PermanentMediaError as e:
                 logging.warning(f"Mídia com erro permanente na msg {getattr(message, 'id', None)} "
                                 f"({e.reason}); tentando fallback web antes de ignorar.")
-                print(f"\n  [AVISO] Mídia inválida na msg {getattr(message, 'id', None)}; "
-                      f"tentando fallback web...")
+                log_above(f"[AVISO] Mídia inválida na msg {getattr(message, 'id', None)}; "
+                          f"tentando fallback web...", color=Colors.WARNING)
                 fallback_ok = False
                 if will_clone:
                     if 'caption_state' in locals():
@@ -738,8 +740,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
     render_progress(scanned, total_to_scan, cloned, ignored, errors,
                     start_ts, status_text, estimator=estimator)
-    sys.stdout.write("\n")
-    sys.stdout.flush()
+    end_progress()
 
     if menu and not topic_entry.get('menu_found'):
         try:
@@ -762,6 +763,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
 
 
 def main():
+    reset_progress()
     print_header()
 
     # --- Verificação de ffmpeg ---

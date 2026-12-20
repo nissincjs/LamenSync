@@ -403,8 +403,13 @@ def download_media_resumable(client, message_id, media_attr, progress_callback=N
         if os.path.exists(filepath):
             offset = os.path.getsize(filepath)
             if offset > 0:
-                print(f"  [RESUME] Continuando download de {safe_name} "
-                      f"a partir de {offset / (1024*1024):.1f} MB")
+                try:
+                    from lamensync_core.progress_renderer import log_above
+                    log_above(f"  [RESUME] Continuando download de {safe_name} "
+                              f"a partir de {offset / (1024*1024):.1f} MB")
+                except Exception:
+                    print(f"  [RESUME] Continuando download de {safe_name} "
+                          f"a partir de {offset / (1024*1024):.1f} MB")
 
         # Usa iter_download com offset para retomar de onde parou
         with open(filepath, "ab") as fd:
