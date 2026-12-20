@@ -7,16 +7,21 @@ from telethon.errors.rpcerrorlist import FloodWaitError
 from lamensync_core.ui_helpers import Colors, color_print
 from lamensync_core.menu_finder import get_topic_name
 from lamensync_core.topic_selector import is_forum_chat, list_forum_topics, choose_topics
+from lamensync_core.chat_ids import normalize_chat_id
 
 
 def get_chat_input(client=None):
     color_print("\n=== CONFIGURAÇÃO DO CHAT DE ORIGEM ===", Colors.CYAN)
-    origin_chat = input("Digite o ID do chat de origem (ID numérico, ex.: -1001234567890): ").strip()
+    origin_chat_raw = input(
+        "Digite o ID do chat de origem (com ou sem -100, ex.: -1001234567890 ou 1234567890): "
+    ).strip()
     try:
-        origin_chat = int(origin_chat)
+        origin_chat = normalize_chat_id(origin_chat_raw)
     except ValueError:
         print("O ID do chat de origem deve ser um número inteiro.")
         raise SystemExit(1)
+    if origin_chat_raw.lstrip().isdigit():
+        print(f"ID interpretado como supergrupo/canal: {origin_chat}")
 
     forum = None
     chat_title = None

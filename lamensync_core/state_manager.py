@@ -7,6 +7,7 @@ from telethon.tl.functions.channels import GetFullChannelRequest
 
 from lamensync_core.config import RESUME_FILE
 from lamensync_core.ui_helpers import Colors, color_print, timed_input
+from lamensync_core.chat_ids import normalize_chat_id
 
 
 def make_topic_entry(topic):
@@ -238,9 +239,11 @@ def configure_destinations(client, origin_chat, topics):
                 print("  Tópico pulado.")
                 break
             if opt == "2":
-                dest_raw = input("  Digite o ID do canal de destino: ").strip()
+                dest_raw = input("  Digite o ID do canal de destino (com ou sem -100): ").strip()
                 try:
-                    dest_id = int(dest_raw)
+                    dest_id = normalize_chat_id(dest_raw)
+                    if dest_raw.lstrip().isdigit():
+                        print(f"  ID interpretado como: {dest_id}")
                     client.get_input_entity(dest_id)
                     full = client(GetFullChannelRequest(dest_id))
                     name = full.chats[0].title
@@ -291,9 +294,11 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
                 raise SystemExit(1)
 
         elif choice == "2":
-            destination_chat = input("Digite o ID do canal de destino: ").strip()
+            dest_raw = input("Digite o ID do canal de destino (com ou sem -100): ").strip()
             try:
-                destination_chat = int(destination_chat)
+                destination_chat = normalize_chat_id(dest_raw)
+                if dest_raw.lstrip().isdigit():
+                    print(f"ID interpretado como: {destination_chat}")
                 destination_entity = client.get_input_entity(destination_chat)
                 full_channel = client(GetFullChannelRequest(destination_chat))
                 channel_name = full_channel.chats[0].title
@@ -321,9 +326,11 @@ def get_destination_option(client, origin_chat, topic_id, state=None, auto_resum
             return destination_chat, channel_name, channel_description, False
 
         elif choice == "2":
-            destination_chat = input("Digite o ID do canal de destino: ").strip()
+            dest_raw = input("Digite o ID do canal de destino (com ou sem -100): ").strip()
             try:
-                destination_chat = int(destination_chat)
+                destination_chat = normalize_chat_id(dest_raw)
+                if dest_raw.lstrip().isdigit():
+                    print(f"ID interpretado como: {destination_chat}")
                 destination_entity = client.get_input_entity(destination_chat)
                 full_channel = client(GetFullChannelRequest(destination_chat))
                 channel_name = full_channel.chats[0].title
