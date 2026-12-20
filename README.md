@@ -100,29 +100,20 @@ python lamensync.py
 
 5. Aguarde a conclusao do processo
 
-### Modo CLI (comandos e flags)
+### Interface interativa (TUI estilo CLI)
 
-Sem argumentos, abre o assistente interativo. Com comandos, vira um CLI scriptavel (o que faltar ele pergunta):
+Sem parametros: abre direto uma interface interativa no terminal, estilo CLI moderno/LLM:
 
 ```bash
-python lamensync.py                                  # assistente interativo
-python lamensync.py clone -o 2068756234              # ID com ou sem -100
-python lamensync.py clone -o -1002068756234 \
-  -t 1,151368,171408 -c all -d new --mode forum -y
-python lamensync.py resume --yes
-python lamensync.py topics -o 2068756234 --search jogos
-python lamensync.py update --check
-python lamensync.py doctor
+python lamensync.py
+# ou
+./lamensync
 ```
 
-- `-t/--topics`: IDs separados por virgula ou `all`.
-- `-c/--content`: `all` ou `text,photo,video,audio,document,sticker` (tambem aceita 1-7).
-- `-d/--destination`: `new` ou ID de um canal existente.
-- `--mode`: `forum` (supergrupo com topicos), `channels` (um canal por topico) ou `manual`.
-- `-y/--yes`: aceita os padroes recomendados sem perguntar.
-- `--no-update`: nao verifica atualizacoes ao iniciar.
-
-Em Linux/macOS/Termux tambem existe o launcher `./lamensync` (ex.: `./lamensync clone ...`).
+- Navegue com `↑/↓`, marque com `Espaço/Enter`, confirme em `Continuar`, volte com `Esc`, saia com `Ctrl+C`.
+- O fluxo e guiado: atualizacao -> retomar/nova -> origem (ID com ou sem `-100`) -> topicos (checkboxes) -> conteudo -> destino -> resumo -> clonagem com progresso ao vivo.
+- Funciona em Linux, macOS, Windows, Termux e SSH; em terminal sem suporte a TUI (VPS/sem TTY) cai automaticamente para o modo texto simples.
+- `LAMENSYNC_PLAIN=1` forca o modo texto; `LAMENSYNC_AUTO_RESUME=1` e usado pelo supervisor.
 
 ### Termux e instalacao automatica
 
@@ -132,7 +123,6 @@ O script instala sozinho as dependencias do `requirements.txt` ao iniciar (tenta
 pkg install python git
 git clone https://github.com/nissincjs/LamenSync.git
 cd LamenSync
-./lamensync doctor
 ./lamensync
 ```
 

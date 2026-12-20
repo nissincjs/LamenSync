@@ -95,7 +95,7 @@ def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True
     if topic_entry.get('destination_chat'):
         return topic_entry['destination_chat']
 
-    print(f"Criando canal de destino para: {label}...")
+    log_above(f"Criando canal de destino para: {label}...")
     destination = create_destination_channel(client, origin_chat, tid, fail_soft=True)
     if not destination:
         if interactive:
@@ -108,7 +108,8 @@ def _ensure_topic_destination(client, origin_chat, topic_entry, interactive=True
                 topic_entry['done'] = True
                 return None
             raise SystemExit(1)
-        print(f"[AVISO] Falha ao criar canal para '{label}'. Pulando tópico.")
+        log_above(f"[AVISO] Falha ao criar canal para '{label}'. Pulando tópico.",
+                  color=Colors.WARNING)
         topic_entry['skipped'] = True
         topic_entry['done'] = True
         return None
@@ -130,7 +131,7 @@ def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
         return True
 
     title = topic_entry.get('title') or f"Tópico {source_tid}"
-    print(f"Criando tópico '{title}' no supergrupo de destino...")
+    log_above(f"Criando tópico '{title}' no supergrupo de destino...")
     dest_topic_id = create_destination_topic(
         client, dest_chat, title,
         closed=bool(topic_entry.get('closed', False)),
@@ -147,7 +148,8 @@ def _ensure_destination_topic(client, dest_chat, topic_entry, interactive=True):
                 topic_entry['done'] = True
                 return False
             raise SystemExit(1)
-        print(f"[AVISO] Falha ao criar o tópico '{title}'. Pulando tópico.")
+        log_above(f"[AVISO] Falha ao criar o tópico '{title}'. Pulando tópico.",
+                  color=Colors.WARNING)
         topic_entry['skipped'] = True
         topic_entry['done'] = True
         return False
@@ -222,7 +224,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
         except Exception as e:
             logging.error(f"Erro ao contar mensagens: {e}")
             time.sleep(5)
-    print(f"Mensagens a processar: {total_to_scan}")
+    log_above(f"Mensagens a processar: {total_to_scan}")
 
     processed_since_reconnect = 0
     start_ts = time.time()
@@ -717,7 +719,7 @@ def _clone_topic(client, origin_chat, destination_chat, destination_entity,
                 client.send_message(destination_entity, menu, reply_to=destination_topic_id)
             else:
                 client.send_message(destination_entity, menu)
-            print("Menu adicionado ao final do canal clonado.")
+            log_above("Menu adicionado ao final do canal clonado.")
         except Exception as e:
             logging.error(f"Erro ao enviar menu: {e}")
 
@@ -1014,5 +1016,5 @@ def main(cli_options=None):
 
 
 if __name__ == "__main__":
-    from lamensync_core.cli import main as cli_main
-    cli_main(app_main=main)
+    from lamensync_core.tui.app import run_app
+    run_app(app_main=main)

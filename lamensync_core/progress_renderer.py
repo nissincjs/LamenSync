@@ -11,6 +11,13 @@ _drawn_lines = 0
 _transfer = None
 _transfer_until = 0.0
 _last_nontty_print = 0.0
+_ui_sink = None
+
+
+def set_ui_sink(sink):
+    """Define um backend alternativo de UI (ex.: TUI) para progresso/logs."""
+    global _ui_sink
+    _ui_sink = sink
 
 
 def _ansi_supported():
@@ -61,6 +68,9 @@ def reset_progress():
 def log_above(text="", color=None):
     """Imprime uma linha de log acima da barra fixa, sem quebra-la."""
     global _drawn
+    if _ui_sink is not None:
+        _ui_sink.log(text, color)
+        return
     if color is not None and color_supported():
         text = f"{color}{text}{Colors.ENDC}"
 
@@ -195,6 +205,9 @@ def _build_lines(state):
 
 def render_progress(scanned, total, cloned, ignored, errors, start_ts, status="", estimator=None):
     global _progress_state, _last_nontty_print
+    if _ui_sink is not None:
+        _ui_sink.set_progress(scanned, total, cloned, ignored, errors, start_ts, status, estimator)
+        return
     _progress_state = {
         "scanned": scanned,
         "total": total,
@@ -225,6 +238,9 @@ def render_progress(scanned, total, cloned, ignored, errors, start_ts, status=""
 
 def render_transfer(action_name, context, current, total, speed_mbps):
     global _transfer, _transfer_until
+    if _ui_sink is not None:
+        _ui_sink.set_transfer(action_name, context, current, total, speed_mbps)
+        return
     if not sys.stdout.isatty():
         return
     now = time.time()
@@ -243,6 +259,9 @@ def render_transfer(action_name, context, current, total, speed_mbps):
 def end_progress():
     """Finaliza a barra atual deixando a ultima linha visivel e libera o estado."""
     global _drawn, _drawn_lines, _progress_state, _transfer, _transfer_until
+    if _ui_sink is not None:
+        _ui_sink.end_progress()
+        return
     if sys.stdout.isatty() and _drawn:
         sys.stdout.write("\n")
         sys.stdout.flush()
